@@ -131,6 +131,101 @@ function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thin
   return { fetchImpl, calls }
 }
 
+function makeMockImageFetch() {
+  const enc = new TextEncoder()
+  const result =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  const fetchImpl = async (_url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {}
+    if (body.method === RPC_METHODS.PREWARM) {
+      return Response.json({ thread: { id: "thread-image-1", model: body.request.model } })
+    }
+    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+      return Response.json({ turn: { id: "turn-image-1", status: "TURN_STATUS_IN_PROGRESS" } })
+    }
+    if (body.method === RPC_METHODS.ATTACH) {
+      const frames = [
+        { result: { notification: { turnStarted: { params: { threadId: "thread-image-1", turn: { id: "turn-image-1" } } } } } },
+        {
+          result: {
+            notification: {
+              itemCompleted: {
+                params: {
+                  threadId: "thread-image-1",
+                  turnId: "turn-image-1",
+                  item: {
+                    imageGeneration: { id: "exec-image-1", result, status: "completed" },
+                    startedAtMs: "1",
+                    completedAtMs: "2",
+                  },
+                },
+              },
+            },
+          },
+        },
+        {
+          result: {
+            notification: {
+              turnCompleted: { params: { threadId: "thread-image-1", turn: { id: "turn-image-1", status: "TURN_STATUS_COMPLETED" } } },
+            },
+          },
+        },
+      ]
+      const stream = new ReadableStream({
+        start(ctrl) {
+          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
+          ctrl.close()
+        },
+      })
+      return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+    }
+    return Response.json({})
+  }
+  return { fetchImpl }
+}
+
+test("server-side image generation surfaces across protocols", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-1" }
+  const { fetchImpl } = makeMockImageFetch()
+  const mgr = new AeonChildSessionManager()
+
+  const responsesReq = parseResponsesRequest({ model: "gpt-6.2-sol", input: "draw an apple", stream: false })
+  const responsesBody = await (
+    await executeProtocolRequest(responsesReq, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  ).json()
+  assert.equal(responsesBody.output.length, 1)
+  assert.equal(responsesBody.output[0].type, "image_generation_call")
+  assert.equal(responsesBody.output[0].status, "completed")
+  assert.match(responsesBody.output[0].result, /^iVBOR/)
+
+  const chatReq = parseChatRequest({ model: "gpt-6.2-sol", messages: [{ role: "user", content: "draw an apple" }] })
+  const chatBody = await (
+    await executeProtocolRequest(chatReq, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  ).json()
+  assert.equal(chatBody.choices[0].message.content, null)
+  assert.match(chatBody.choices[0].message.images[0].image_url.url, /^data:image\/png;base64,/)
+
+  const anthropicReq = parseAnthropicRequest({
+    model: "gpt-6.2-sol",
+    max_tokens: 100,
+    messages: [{ role: "user", content: "draw an apple" }],
+  })
+  const anthropicBody = await (
+    await executeProtocolRequest(anthropicReq, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  ).json()
+  const imageBlock = anthropicBody.content.find((b) => b.type === "image")
+  assert.ok(imageBlock)
+  assert.equal(imageBlock.source.media_type, "image/png")
+  assert.match(imageBlock.source.data, /^iVBOR/)
+
+  const streamReq = parseResponsesRequest({ model: "gpt-6.2-sol", input: "draw an apple", stream: true })
+  const streamRes = await executeProtocolRequest(streamReq, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  const sseText = await streamRes.text()
+  assert.match(sseText, /"type":"image_generation_call"/)
+  assert.match(sseText, /event: response\.output_item\.done/)
+  assert.equal(sseText.includes('"type":"message"'), false)
+})
+
 test("normalizeEffort, normalizeServiceTier, and stripProviderPrefix handle ultra, fast, priority, and prefixes", () => {
   assert.equal(normalizeEffort("ultra"), "ultra")
   assert.equal(normalizeEffort("EXTRA_HIGH"), "xhigh")
