@@ -297,7 +297,7 @@ function renderStats(payload) {
 
   const recentBody = $("stats-recent-body")
   recentBody.replaceChildren()
-  const recent = Array.isArray(s.recent) ? s.recent.slice(0, 20) : []
+  const recent = Array.isArray(s.recent) ? s.recent.slice(0, 100) : []
   if (recent.length === 0) {
     const tr = document.createElement("tr")
     const td = document.createElement("td")

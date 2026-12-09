@@ -499,7 +499,7 @@ test("GatewayStateStore migrates legacy single auth and supports multi-account r
     })
     assert.equal(disabledB.status, 403)
 
-    // 8. Reset stats clears counters
+    // 8. Reset stats clears counters & recent cap is 100
     await fetch(`${baseUrl}/admin/stats/reset`, {
       method: "POST",
       headers: { Authorization: `Bearer ${adminKey}` },
@@ -509,6 +509,14 @@ test("GatewayStateStore migrates legacy single auth and supports multi-account r
     }).then((r) => r.json())
     assert.equal(afterReset.stats.totalRequests, 0)
     assert.equal(afterReset.stats.totalTokens, 0)
+
+    const capStore = new GatewayStateStore(path.join(tmpDir, "cap-state.json"))
+    for (let i = 1; i <= 120; i++) {
+      capStore.recordRequestStats({ path: "/v1/responses", model: `m-${i}`, status: 200 })
+    }
+    assert.equal(capStore.state.stats.recent.length, 100)
+    assert.equal(capStore.state.stats.recent[0].model, "m-21")
+    assert.equal(capStore.state.stats.recent[99].model, "m-120")
   } finally {
     await new Promise((resolve) => {
       server.close(() => resolve())
