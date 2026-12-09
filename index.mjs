@@ -6,6 +6,7 @@ import {
   NPM_RESPONSES,
   PROVIDER_ID,
   PROVIDER_NAME,
+  VIRTUAL_IMAGE_MODELS,
 } from "./lib/constants.mjs"
 import {
   defaultCodexAuthPath,
@@ -68,7 +69,7 @@ function toConfigModel(m) {
     },
     modalities: {
       input: m.image !== false ? ["text", "image"] : ["text"],
-      output: ["text"],
+      output: m.imageOutput ? ["text", "image"] : ["text"],
     },
     variants,
     provider: {
@@ -104,7 +105,7 @@ function toRuntimeModel(m) {
       attachment: m.image !== false,
       toolcall: true,
       input: { text: true, image: m.image !== false, audio: false, video: false, pdf: false },
-      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: { text: true, image: Boolean(m.imageOutput), audio: false, video: false, pdf: false },
       interleaved: false,
     },
     variants,
@@ -406,7 +407,10 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
 
             if (method === "GET" && /\/models\/?$/i.test(pathname)) {
               const live = await listLiveModels(liveCred, { signal }).catch(() => [])
-              return Response.json(buildModelsListResponse(live.length ? live : DEFAULT_MODELS))
+              const base = live.length ? live : DEFAULT_MODELS
+              const seen = new Set(base.map((m) => m.id))
+              const virtual = VIRTUAL_IMAGE_MODELS.filter((m) => !seen.has(m.id))
+              return Response.json(buildModelsListResponse([...base, ...virtual]))
             }
 
             let bodyText = ""
@@ -467,7 +471,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
     async config(config) {
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
-      const defaultMap = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toConfigModel(m)]))
+      const defaultMap = Object.fromEntries([...DEFAULT_MODELS, ...VIRTUAL_IMAGE_MODELS].map((m) => [m.id, toConfigModel(m)]))
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: NPM_RESPONSES,
@@ -480,21 +484,31 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth, signal } = {}) {
+        const addVirtual = (map) => {
+          for (const m of VIRTUAL_IMAGE_MODELS) {
+            if (!map[m.id]) map[m.id] = toRuntimeModel(m)
+          }
+          return map
+        }
+        const withVirtual = (models) => addVirtual(Object.fromEntries(models.map((m) => [m.id, toRuntimeModel(m)])))
         const cred = await resolveUpstreamCredential(auth, { allowLocalFallback: false, signal }).catch(() => null)
-        if (!cred) return provider.models
+        if (!cred) {
+          if (Array.isArray(provider.models)) return withVirtual(provider.models)
+          return addVirtual({ ...(provider?.models || {}) })
+        }
         try {
           const live = await listLiveModels(cred, { signal })
           if (live.length > 0) {
-            return Object.fromEntries(live.map((m) => [m.id, toRuntimeModel(m)]))
+            return withVirtual(live)
           }
         } catch (err) {
-          const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m)]))
+          const fallback = withVirtual(DEFAULT_MODELS)
           fallback[FELL_BACK] = true
           fallback[FELL_BACK_WHY] = err?.message || String(err)
           if (err?.signIn === "expired") throw err
           return fallback
         }
-        const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m)]))
+        const fallback = withVirtual(DEFAULT_MODELS)
         fallback[FELL_BACK] = true
         return fallback
       },

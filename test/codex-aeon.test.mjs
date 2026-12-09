@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import os from "node:os"
 import path from "node:path"
 import fs from "node:fs"
-import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
+import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS, resolveUpstreamModel, VIRTUAL_IMAGE_MODELS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readMagpieCodexAuth, refreshOAuthToken, resolveUpstreamCredential } from "../lib/auth.mjs"
 import { AeonChildSessionManager, normalizeToolOutputItems, truncateTextHeadTail } from "../lib/aeon-client.mjs"
 import {
@@ -318,6 +318,53 @@ test("Responses, Chat, and Anthropic parsers map model, effort, service_tier, in
   assert.equal(a.effort, "ultra")
   assert.equal(a.serviceTier, "fast")
   assert.equal(a.baseInstructions, "anthro sys")
+})
+
+test("virtual gpt-image-2 model is advertised and aliased to gpt-6.2-astra upstream", async () => {
+  assert.equal(resolveUpstreamModel("gpt-image-2"), "gpt-6.2-astra")
+  assert.equal(resolveUpstreamModel("codex-aeon/gpt-image-2"), "gpt-6.2-astra")
+  assert.equal(resolveUpstreamModel("gpt-6.2-sol"), "gpt-6.2-sol")
+  assert.ok(VIRTUAL_IMAGE_MODELS.some((m) => m.id === "gpt-image-2" && m.imageOutput === true))
+
+  // The public model stays gpt-image-2 in the response; only the aeon call is rewritten.
+  const r = parseResponsesRequest({ model: "gpt-image-2", input: "draw a cat", stream: false })
+  assert.equal(r.model, "gpt-image-2")
+  assert.equal(r.upstreamModel, "gpt-6.2-astra")
+
+  const c = parseChatRequest({ model: "gpt-image-2", messages: [{ role: "user", content: "draw" }] })
+  assert.equal(c.model, "gpt-image-2")
+  assert.equal(c.upstreamModel, "gpt-6.2-astra")
+
+  const a = parseAnthropicRequest({ model: "gpt-image-2", messages: [{ role: "user", content: "draw" }] })
+  assert.equal(a.model, "gpt-image-2")
+  assert.equal(a.upstreamModel, "gpt-6.2-astra")
+
+  // Provider hook keeps the virtual model even when no account is signed in.
+  const hooks = await CodexAeonPlugin({ magpie: { option: () => true } })
+  const models = await hooks.provider.models({ models: {} }, {})
+  assert.equal(models["gpt-image-2"].id, "gpt-image-2")
+  assert.equal(models["gpt-image-2"].capabilities.output.image, true)
+})
+
+test("Chat request with image modalities tells upstream to draw and keeps the prompt", () => {
+  const c = parseChatRequest({
+    model: "gpt-image-2",
+    messages: [{ role: "user", content: [{ type: "text", text: "a tiny blue square" }] }],
+    modalities: ["image", "text"],
+    stream: false,
+  })
+  assert.equal(c.upstreamModel, "gpt-6.2-astra")
+  assert.match(c.baseInstructions, /built-in image generation tool/)
+  const rendered = JSON.stringify(c.inputItems)
+  assert.match(rendered, /Generate an image: a tiny blue square/)
+
+  // A plain chat request is not turned into an image request.
+  const textOnly = parseChatRequest({
+    model: "gpt-6.2-astra",
+    messages: [{ role: "user", content: "hello" }],
+  })
+  assert.doesNotMatch(textOnly.baseInstructions || "", /built-in image generation tool/)
+  assert.doesNotMatch(JSON.stringify(textOnly.inputItems), /Generate an image:/)
 })
 
 test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach + AddUserMessage with serviceTier", async () => {
@@ -780,8 +827,9 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   const cfg = {}
   await hooks.config(cfg)
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
-  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 8)
+  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "Codex Aeon · GPT-6.2-Astra")
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["text", "image"])
 })
 
 test("readMagpieCodexAuth reads codex entry from Magpie logins.json", () => {
