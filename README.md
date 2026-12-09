@@ -1,7 +1,10 @@
 dot羊毛测试api，若api不可用，说明该项目不可用
 
+# (注:为防止爬虫，apikey最后一位多了一个1，手动删掉）
+
 https://sub4api.com
-sk-ac365b6b5fcd74fb4924713e87256f77aae189876d70e0224176f704ddade9b0
+
+sk-ac365b6b5fcd74fb4924713e87256f77aae189876d70e0224176f704ddade9b01
 
 
 # opencode-codex-aeon-auth
