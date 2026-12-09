@@ -2,7 +2,7 @@
 # opencode-codex-aeon-auth
 
 > Forked & extended from [`hacksynth/opencode-codex-aeon-auth`](https://github.com/hacksynth/opencode-codex-aeon-auth).  
-> [![Community: LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-blue)](https://linux.do) — 本开源项目链接并认可 [LINUX DO 社区](https://linux.do)。
+> [![Community: LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-blue)](https://linux.do) — 本开源项目链接并认可 [LINUX DO 社区](https://linux.do) https://linux.do/t/topic/3332678。
 
 ### 本仓库新增与修复内容（What's New in This Fork）
 
