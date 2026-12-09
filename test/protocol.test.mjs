@@ -246,3 +246,48 @@ test("computeHistoryCharBudget scales with the model context window", () => {
   assert.ok(astra > 0)
   assert.ok(sol > astra)
 })
+
+test("parseResponsesRequest extracts additional_tools -> namespace -> custom from input", () => {
+  const parsed = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    instructions: "Codex instructions",
+    input: [
+      {
+        type: "additional_tools",
+        tools: [
+          {
+            type: "namespace",
+            name: "codex_host",
+            description: "Local host tools",
+            tools: [{ type: "custom", name: "exec", description: "Execute command" }],
+          },
+          { type: "local_shell" },
+        ],
+      },
+      { role: "user", content: [{ type: "input_text", text: "Read 源码位置.txt" }] },
+    ],
+  })
+
+  assert.equal(parsed.dynamicTools.length, 2)
+  const nsGroup = parsed.dynamicTools.find((t) => t.namespace)
+  assert.equal(nsGroup.namespace.name, "codex_host")
+  assert.equal(nsGroup.namespace.tools.values[0].function.name, "exec")
+  assert.equal(nsGroup.namespace.tools.values[0].function.inputSchema.properties.input.type, "string")
+  assert.equal(parsed.customToolNames.has("exec"), true)
+
+  const shellFn = parsed.dynamicTools.find((t) => t.function)
+  assert.equal(shellFn.function.name, "client_local_shell")
+
+  const instructions = [parsed.baseInstructions, parsed.developerInstructions].filter(Boolean).join("\n")
+  assert.match(instructions, /codex_host\.exec/)
+  assert.match(nsGroup.namespace.tools.values[0].function.description, /NOT top-level exec/)
+
+  const resolved = resolveClientToolCall(
+    { name: "exec", namespace: "codex_host", argumentsObj: { input: "cat 源码位置.txt" }, argumentsJson: '{"input":"cat 源码位置.txt"}' },
+    parsed.toolMetaMap,
+  )
+  assert.equal(resolved.name, "exec")
+  assert.equal(resolved.namespace, "codex_host")
+  assert.equal(resolved.kind, "custom")
+  assert.equal(resolved.customInput, "cat 源码位置.txt")
+})

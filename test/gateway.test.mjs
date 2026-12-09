@@ -1,0 +1,282 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { createGatewayServer, GatewayStateStore, maskEmail, maskSecret } from "../gateway.mjs"
+
+function makeFakeJwt(payload) {
+  const h = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
+  const p = Buffer.from(JSON.stringify(payload)).toString("base64url")
+  return `${h}.${p}.sig`
+}
+
+async function withServer({ pluginFactory, apiKey = "ocae_test_secret_key_1234567890" } = {}, fn) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocae-gw-test-"))
+  const statePath = path.join(tmpDir, "gateway-state.json")
+  const { server, store } = await createGatewayServer({ statePath, apiKey, pluginFactory })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const { port } = server.address()
+  const baseUrl = `http://127.0.0.1:${port}`
+  try {
+    await fn({ baseUrl, store, statePath, apiKey })
+  } finally {
+    await new Promise((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections?.()
+    })
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+test("GatewayStateStore generates strong API key, masks PII, and persists options securely", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocae-store-test-"))
+  const statePath = path.join(tmpDir, "state.json")
+  try {
+    const store = new GatewayStateStore(statePath)
+    const key = store.getApiKey()
+    assert.ok(key.startsWith("ocae_") && key.length >= 40)
+    assert.ok(!maskSecret(key).includes(key))
+    assert.equal(maskEmail("alice@example.com"), "al***@example.com")
+    assert.equal(store.getOption("fast_mode", false), false)
+
+    store.updateOptions({ fast_mode: true, ultra_effort: true, unknown_key: "ignored" })
+    const reloaded = new GatewayStateStore(statePath)
+    assert.equal(reloaded.getApiKey(), key)
+    assert.equal(reloaded.getOption("fast_mode", false), true)
+    assert.equal(reloaded.getOption("ultra_effort", false), true)
+    assert.equal(reloaded.getOption("unknown_key", "missing"), "missing")
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("Gateway serves hardened Web UI, enforces method allow-list, and validates API keys", async () => {
+  await withServer({}, async ({ baseUrl, apiKey }) => {
+    const uiRes = await fetch(`${baseUrl}/`)
+    assert.equal(uiRes.status, 200)
+    assert.match(uiRes.headers.get("content-type") || "", /text\/html/)
+    assert.match(uiRes.headers.get("content-security-policy") || "", /script-src 'self'/)
+    assert.equal(uiRes.headers.get("x-content-type-options"), "nosniff")
+    assert.equal(uiRes.headers.get("x-frame-options"), "DENY")
+    assert.equal(uiRes.headers.get("cache-control"), "no-store")
+    const html = await uiRes.text()
+    assert.match(html, /Codex Aeon 网关控制台/)
+
+    const jsRes = await fetch(`${baseUrl}/ui/app.js`)
+    assert.equal(jsRes.status, 200)
+    const cssRes = await fetch(`${baseUrl}/ui/app.css`)
+    assert.equal(cssRes.status, 200)
+
+    const putMethod = await fetch(`${baseUrl}/admin/options`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${apiKey}` },
+    })
+    assert.equal(putMethod.status, 405)
+
+    const unauth = await fetch(`${baseUrl}/v1/models`)
+    assert.equal(unauth.status, 401)
+
+    const okStatus = await fetch(`${baseUrl}/admin/status`, {
+      headers: { "X-Api-Key": apiKey },
+    })
+    assert.equal(okStatus.status, 200)
+
+    const optsRes = await fetch(`${baseUrl}/admin/options`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ fast_mode: true }),
+    })
+    assert.equal(optsRes.status, 200)
+    const optsJson = await optsRes.json()
+    assert.equal(optsJson.options.fast_mode, true)
+  })
+})
+
+test("Web UI session login enforces HttpOnly cookie, CSRF token, logout invalidation, and rate limit", async () => {
+  await withServer({}, async ({ baseUrl, apiKey }) => {
+    // Login with wrong key fails
+    const badLogin = await fetch(`${baseUrl}/ui/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apiKey: "wrong-secret" }),
+    })
+    assert.equal(badLogin.status, 401)
+
+    // Login with valid key sets HttpOnly cookie and returns CSRF token
+    const loginRes = await fetch(`${baseUrl}/ui/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apiKey }),
+    })
+    assert.equal(loginRes.status, 200)
+    const setCookie = loginRes.headers.get("set-cookie") || ""
+    assert.match(setCookie, /ocae_sid=/)
+    assert.match(setCookie, /HttpOnly/)
+    assert.match(setCookie, /SameSite=Strict/)
+    const cookieHeader = setCookie.split(";")[0]
+    const { csrfToken } = await loginRes.json()
+    assert.ok(csrfToken && csrfToken.length >= 32)
+
+    // Session GET works with cookie
+    const sessRes = await fetch(`${baseUrl}/ui/session`, { headers: { Cookie: cookieHeader } })
+    const sessJson = await sessRes.json()
+    assert.equal(sessJson.authenticated, true)
+
+    // POST with cookie but without CSRF token is rejected (403)
+    const missingCsrf = await fetch(`${baseUrl}/admin/options`, {
+      method: "POST",
+      headers: { Cookie: cookieHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ fast_mode: true }),
+    })
+    assert.equal(missingCsrf.status, 403)
+
+    // POST with cookie + valid CSRF token succeeds
+    const withCsrf = await fetch(`${baseUrl}/admin/options`, {
+      method: "POST",
+      headers: {
+        Cookie: cookieHeader,
+        "X-CSRF-Token": csrfToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ fast_mode: true }),
+    })
+    assert.equal(withCsrf.status, 200)
+
+    // Logout invalidates session
+    const logoutRes = await fetch(`${baseUrl}/ui/logout`, {
+      method: "POST",
+      headers: { Cookie: cookieHeader, "X-CSRF-Token": csrfToken },
+    })
+    assert.equal(logoutRes.status, 200)
+
+    const afterLogout = await fetch(`${baseUrl}/admin/status`, {
+      headers: { Cookie: cookieHeader },
+    })
+    assert.equal(afterLogout.status, 401)
+
+    // Exceeding login rate limit returns 429
+    let got429 = false
+    for (let i = 0; i < 25; i++) {
+      const r = await fetch(`${baseUrl}/ui/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiKey: "wrong" }),
+      })
+      if (r.status === 429) {
+        got429 = true
+        break
+      }
+    }
+    assert.equal(got429, true)
+  })
+})
+
+test("Gateway forwards models, chat completions SSE, responses, and auth import through plugin", async () => {
+  const jwt = makeFakeJwt({
+    email: "dev@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_test", chatgpt_plan_type: "plus" },
+  })
+
+  const mockPluginFactory = async ({ client }) => ({
+    auth: {
+      async import(texts) {
+        const parsed = JSON.parse(texts[0])
+        if (!parsed.access_token) return [{ type: "failed", error: "missing token" }]
+        return [
+          {
+            type: "success",
+            provider: "codex-aeon",
+            access: parsed.access_token,
+            refresh: "rt_mock",
+            expires: Date.now() + 3600_000,
+            accountId: "dev@example.com",
+            metadata: { accountId: "acct_test", email: "dev@example.com", plan: "plus" },
+          },
+        ]
+      },
+      async usage(getAuth) {
+        const a = await getAuth()
+        return a ? { user: "dev@example.com", plan: "Plus", windows: [] } : { error: "not signed in" }
+      },
+      async loader(getAuth) {
+        const a = await getAuth()
+        if (!a?.access) return {}
+        return {
+          baseURL: "https://codex-cloud-backend.chatgpt.com/v1",
+          apiKey: a.access,
+          async fetch(input) {
+            const pathname = new URL(String(input)).pathname
+            if (pathname.endsWith("/models")) {
+              return Response.json({ object: "list", data: [{ id: "gpt-6.2-sol", object: "model" }] })
+            }
+            if (pathname.endsWith("/chat/completions")) {
+              const encoder = new TextEncoder()
+              const stream = new ReadableStream({
+                start(controller) {
+                  controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'))
+                  controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+                  controller.close()
+                },
+              })
+              return new Response(stream, {
+                status: 200,
+                headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+              })
+            }
+            await client.auth.set({ path: { id: "codex-aeon" }, body: { ...a, refreshedAt: 1 } })
+            return Response.json({ id: "resp_1", status: "completed", pathname })
+          },
+        }
+      },
+    },
+  })
+
+  await withServer({ pluginFactory: mockPluginFactory }, async ({ baseUrl, apiKey }) => {
+    const beforeImport = await fetch(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    })
+    assert.equal(beforeImport.status, 503)
+
+    const imp = await fetch(`${baseUrl}/admin/auth/import`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ authJson: { access_token: jwt } }),
+    })
+    assert.equal(imp.status, 200)
+    const impJson = await imp.json()
+    assert.equal(impJson.ok, true)
+    assert.equal(impJson.emailMasked, "de***@example.com")
+
+    const models = await fetch(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    })
+    assert.equal(models.status, 200)
+    const modelsJson = await models.json()
+    assert.equal(modelsJson.data[0].id, "gpt-6.2-sol")
+
+    const sseRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(sseRes.status, 200)
+    assert.match(sseRes.headers.get("content-type") || "", /text\/event-stream/)
+    const sseText = await sseRes.text()
+    assert.match(sseText, /"content":"ok"/)
+    assert.match(sseText, /\[DONE\]/)
+
+    const respRes = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { "X-Api-Key": apiKey, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    })
+    assert.equal(respRes.status, 200)
+    const respJson = await respRes.json()
+    assert.equal(respJson.pathname, "/v1/responses")
+  })
+})

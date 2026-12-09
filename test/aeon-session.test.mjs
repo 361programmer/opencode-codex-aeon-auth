@@ -1,6 +1,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { AeonChildSessionManager, iterNdjsonEnvelopes } from "../lib/aeon-client.mjs"
+import { RPC_METHODS } from "../lib/constants.mjs"
+import { AeonChildSessionManager, executeAeonChildStream, iterNdjsonEnvelopes } from "../lib/aeon-client.mjs"
+import { parseResponsesRequest, executeProtocolRequest } from "../lib/translator.mjs"
 import { makeMockAsbFetch } from "./helpers.mjs"
 
 test("NDJSON envelope reader accepts multi-megabyte image lines split across chunks", async () => {
@@ -75,4 +77,115 @@ test("AeonChildSessionManager isolates standby pool by serviceTier and reflects 
     fetchImpl,
   })
   assert.equal(t3.reused, false)
+})
+
+test("Cached threads (convThreads, standby, previousResponseId) recover from Attach HTTP 400 unknown thread", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-1" }
+  const enc = new TextEncoder()
+
+  const makeFetchWithDeadThreads = (deadIds) => {
+    let seq = 0
+    const calls = []
+    const fetchImpl = async (_url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : {}
+      calls.push(body)
+      if (body.method === RPC_METHODS.PREWARM) {
+        seq += 1
+        return Response.json({ serviceTier: { null: {} }, thread: { id: `th-${seq}`, model: body.request.model } })
+      }
+      if (body.method === RPC_METHODS.RESUME) {
+        return Response.json({})
+      }
+      if (body.method === RPC_METHODS.ATTACH) {
+        if (deadIds.has(body.request.threadId)) {
+          return Response.json({ message: "unknown thread" }, { status: 400 })
+        }
+        const stream = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(enc.encode(`${JSON.stringify({ result: { notification: { turnStarted: { params: { turn: { id: "t1" } } } } } })}\n`))
+            ctrl.enqueue(enc.encode(`${JSON.stringify({ result: { notification: { itemAgentMessageDelta: { params: { turnId: "t1", delta: "RECOVERED" } } } } })}\n`))
+            ctrl.enqueue(enc.encode(`${JSON.stringify({ result: { notification: { turnCompleted: { params: { turn: { id: "t1", status: "TURN_STATUS_COMPLETED" } } } } } })}\n`))
+            ctrl.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+      }
+      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+        return Response.json({ turn: { id: "t1", status: "TURN_STATUS_IN_PROGRESS" } })
+      }
+      return Response.json({})
+    }
+    return { fetchImpl, calls }
+  }
+
+  // 1. Standby thread returns 400 unknown thread on Attach -> falls back to fresh Prewarm
+  {
+    const dead = new Set(["th-dead-standby"])
+    const { fetchImpl, calls } = makeFetchWithDeadThreads(dead)
+    const mgr = new AeonChildSessionManager({ maxStandby: 2 })
+    mgr.standby.push({
+      key: mgr._key(cred, "gpt-6.2-astra", { serviceTier: "" }),
+      threadId: "th-dead-standby",
+      appliedServiceTier: null,
+      createdAt: Date.now(),
+    })
+    const req = parseResponsesRequest({ model: "gpt-6.2-astra", input: "hi", stream: false })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    assert.equal(res.status, 200)
+    assert.equal((await res.json()).output_text, "RECOVERED")
+    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
+  }
+
+  // 2. previousResponseId chain returns 400 unknown thread on Attach -> deletes stale chain and falls back to fresh Prewarm
+  {
+    const dead = new Set(["th-dead-chain"])
+    const { fetchImpl } = makeFetchWithDeadThreads(dead)
+    const mgr = new AeonChildSessionManager()
+    mgr.saveChain("resp_stale", "th-dead-chain", "gpt-6.2-astra", cred.accountId)
+    const req = parseResponsesRequest({
+      model: "gpt-6.2-astra",
+      previous_response_id: "resp_stale",
+      input: "follow up",
+      stream: false,
+    })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    assert.equal(res.status, 200)
+    assert.equal((await res.json()).output_text, "RECOVERED")
+    assert.equal(mgr.getChain("resp_stale", cred.accountId), null)
+  }
+
+  // 3. convThreads returns 400 thread not found on Attach -> drops stale entry and falls back to fresh Prewarm
+  {
+    const { fetchImpl } = makeFetchWithDeadThreads(new Set(["th-dead-conv"]))
+    const mgr = new AeonChildSessionManager()
+    const turn2 = parseResponsesRequest({
+      model: "gpt-6.2-astra",
+      input: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "a1" },
+        { role: "user", content: "q2" },
+      ],
+      stream: false,
+    })
+    mgr.saveConversationThread(turn2.conversationPrefixHash, {
+      threadId: "th-dead-conv",
+      accountId: cred.accountId,
+      model: "gpt-6.2-astra",
+      appliedServiceTier: null,
+    })
+    const out = []
+    for await (const ev of executeAeonChildStream(cred, {
+      model: turn2.model,
+      effort: turn2.effort,
+      inputItems: turn2.inputItems,
+      latestInputItems: turn2.latestInputItems,
+      conversationPrefixHash: turn2.conversationPrefixHash,
+      warmPool: false,
+      sessionManager: mgr,
+      fetchImpl,
+    })) {
+      out.push(ev)
+    }
+    assert.ok(out.some((e) => e.type === "text_delta" && e.delta === "RECOVERED"))
+  }
 })

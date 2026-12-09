@@ -10,3 +10,4 @@ auth.json
 logins.json
 plugin-auth.json
 codex-aeon-state.json
+gateway-state.json

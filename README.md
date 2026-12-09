@@ -9,6 +9,24 @@ sk-ac365b6b5fcd74fb4924713e87256f77aae189876d70e0224176f704ddade9b01
 
 # opencode-codex-aeon-auth
 
+> Forked & extended from [`hacksynth/opencode-codex-aeon-auth`](https://github.com/hacksynth/opencode-codex-aeon-auth).
+
+### 本仓库新增与修复内容（What's New in This Fork）
+
+在保留原版 OpenCode / Magpie 纯插件全部能力的基础上，本仓库新增了独立 HTTP 网关与可视化 Web 控制台，并修复了 Codex CLI / Desktop 接入过程中的关键协议与线程复用问题：
+
+1. **新增独立 HTTP 网关（[`gateway.mjs`](./gateway.mjs)）**
+   - 无需依赖 OpenCode 或 Magpie 宿主，直接通过 `node gateway.mjs` 启动独立服务端，暴露标准 `/v1/models`、`/v1/responses`、`/v1/chat/completions`、`/v1/messages`、`/v1/images/generations` 接口。
+   - 支持 API Key（`Bearer` / `X-Api-Key`）恒定时间校验、OAuth 刷新持久化、请求限流与脱敏状态接口。
+2. **新增 Web 管理控制台 UI（[`ui/`](./ui/)）**
+   - 内置可视化后台页面（默认 `http://127.0.0.1:14327/`），基于 `HttpOnly` Cookie 会话与 CSRF Token 防护。
+   - 支持网页端**拖拽/选择上传 `auth.json`、粘贴 JSON 原文或 Access Token** 导入凭据（告别纯命令行配置）、查看账户额度卡片、切换运行选项（`fast_mode`、`ultra_effort`、`reasoning_summary`、`warm_thread_pool`）及在线模型协议测试。
+3. **修复 Codex CLI / Desktop 读取文件等本地工具报“未选择执行环境”的 Bug**
+   - 兼容解析 `POST /v1/responses` 请求体 `input` 中的 `type: "additional_tools"`（展开 `namespace` 与 `type: "custom"` 工具，如 `exec`），并支持无 `name` 的 `local_shell` / `shell` / `apply_patch` 工具与 `local_shell_call` 历史记录。
+   - 为命名空间下命中云端内置名的工具注入强制路由提示，并在流式与非流式 `custom_tool_call` 响应中完整保留 `namespace` 字段，避免工具调用落入云端无环境沙盒导致报 `"No execution environment is selected"` / “未选择执行环境”。
+4. **修复缓存线程 `unknown thread` (HTTP 400) 问题**
+   - 当复用 `convThreads`、`standby` 预热池或 `previousResponseId` 链调用 `ThreadService/Attach` 在 `!admitted` 阶段遇到 `HTTP 400: unknown thread` / `thread not found` 时，自动清理失效缓存并回退到全新 `Prewarm` 线程重试。
+
 [![CI](https://github.com/hacksynth/opencode-codex-aeon-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/hacksynth/opencode-codex-aeon-auth/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 Pure OpenCode (1.x & 2.x) and [Magpie](https://github.com/yetone/magpie) provider plugin for **Codex Aeon** — zero runtime dependencies, pure ESM (`Node >= 22` / `Bun`).
@@ -108,6 +126,25 @@ npm run lint
 ```
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the code layout and release steps, [SECURITY.md](./SECURITY.md) for reporting issues, and [CHANGELOG.md](./CHANGELOG.md) for changes.
+
+---
+
+## Standalone HTTP Gateway & Web Console
+
+In addition to functioning as a pure OpenCode / Magpie plugin, this fork includes a zero-dependency standalone HTTP gateway ([`gateway.mjs`](./gateway.mjs)) and Web Admin Console ([`ui/`](./ui/)):
+
+```bash
+# Start the HTTP gateway + Web UI (default: http://127.0.0.1:14327/)
+node gateway.mjs
+```
+
+- **Endpoints**: `/v1/models`, `/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `/v1/images/generations` (and `/health` for unauthenticated liveness checks).
+- **Web UI**: Open `http://127.0.0.1:14327/` and sign in with the generated `GATEWAY_API_KEY` (stored with `0600` permissions in `GATEWAY_STATE_PATH`) to upload/paste `auth.json` or JWT tokens, inspect usage windows, toggle options (`fast_mode`, `ultra_effort`, `reasoning_summary`, `warm_thread_pool`), and run live protocol tests.
+- **Gateway Environment Variables**:
+  - `GATEWAY_HOST` (default `127.0.0.1`)
+  - `GATEWAY_PORT` (default `14327`)
+  - `GATEWAY_STATE_PATH` (default `~/.config/opencode-codex-aeon-auth/gateway-state.json`)
+  - `GATEWAY_API_KEY` (optional override; auto-generated if unset)
 
 ---
 

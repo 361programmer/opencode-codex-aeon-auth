@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Codex Aeon 网关控制台</title>
+    <link rel="stylesheet" href="/ui/app.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-badge">AEON</div>
+          <div>
+            <h1>Codex Aeon 网关控制台</h1>
+            <p class="sub">opencode-codex-aeon-auth · 独立 HTTP 网关</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="status-pill" class="pill pill-muted">检查中...</span>
+          <button id="btn-logout" class="btn btn-ghost hidden" type="button">退出登录</button>
+        </div>
+      </header>
+
+      <div id="toast-area" class="toast-area" aria-live="polite"></div>
+
+      <!-- 登录视图 -->
+      <section id="view-login" class="card login-card">
+        <h2>管理员登录</h2>
+        <p class="muted">
+          请输入网关 API Key（可在服务器 <code>/var/lib/opencode-codex-aeon-auth/state.json</code> 查看）。认证通过后将建立受 <code>HttpOnly</code> Cookie 与 CSRF Token 保护的临时会话。
+        </p>
+        <form id="login-form" class="stack">
+          <label class="field">
+            <span>网关 API Key</span>
+            <input
+              id="login-key"
+              type="password"
+              autocomplete="current-password"
+              placeholder="ocae_..."
+              required
+              minlength="8"
+            />
+          </label>
+          <div class="row">
+            <button id="btn-login" class="btn btn-primary" type="submit">登录控制台</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 控制台主视图 -->
+      <main id="view-main" class="grid hidden">
+        <!-- 上游账号与凭据导入 -->
+        <section class="card">
+          <div class="card-head">
+            <h2>1. 上游 Codex 凭据</h2>
+            <button id="btn-refresh-status" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
+          </div>
+
+          <div id="account-summary" class="info-box">
+            <div class="kv"><span>登录状态</span><strong id="acct-signed-in">未配置</strong></div>
+            <div class="kv"><span>账号邮箱</span><strong id="acct-email">-</strong></div>
+            <div class="kv"><span>Account ID</span><strong id="acct-id">-</strong></div>
+            <div class="kv"><span>订阅计划</span><strong id="acct-plan">-</strong></div>
+            <div class="kv"><span>过期时间</span><strong id="acct-expires">-</strong></div>
+          </div>
+
+          <div class="tabs" role="tablist">
+            <button id="tab-file" class="tab active" type="button" data-tab="file">上传 auth.json</button>
+            <button id="tab-json" class="tab" type="button" data-tab="json">粘贴 auth.json</button>
+            <button id="tab-token" class="tab" type="button" data-tab="token">粘贴 Access Token</button>
+          </div>
+
+          <form id="import-form" class="stack">
+            <div id="panel-file" class="tab-panel">
+              <label id="dropzone" class="dropzone" for="auth-file-input">
+                <input id="auth-file-input" type="file" accept=".json,application/json" />
+                <span id="dropzone-label">点击选择本地 <code>auth.json</code> 或拖拽文件到此区域</span>
+              </label>
+            </div>
+
+            <div id="panel-json" class="tab-panel hidden">
+              <label class="field">
+                <span>auth.json 原文（支持包含 tokens.access_token / refresh_token）</span>
+                <textarea id="import-json-text" rows="5" placeholder='{"tokens":{"access_token":"eyJ...","refresh_token":"rt_..."}}'></textarea>
+              </label>
+            </div>
+
+            <div id="panel-token" class="tab-panel hidden">
+              <label class="field">
+                <span>ChatGPT Access Token (JWT)</span>
+                <textarea id="import-token-text" rows="4" placeholder="eyJhbGciOiJSUzI1NiIs..."></textarea>
+              </label>
+            </div>
+
+            <div class="row">
+              <button id="btn-import" class="btn btn-primary" type="submit">验证并导入凭据</button>
+              <button id="btn-usage" class="btn btn-secondary" type="button">读取账户额度</button>
+            </div>
+          </form>
+
+          <div id="usage-box" class="usage-box hidden">
+            <div class="usage-head">
+              <strong>账户额度与限流窗口（仅展示）</strong>
+              <span id="usage-balance" class="muted"></span>
+            </div>
+            <div id="usage-windows" class="stack-sm"></div>
+          </div>
+        </section>
+
+        <!-- 运行选项与接入地址 -->
+        <section class="card">
+          <div class="card-head">
+            <h2>2. 网关运行选项与接入信息</h2>
+          </div>
+
+          <form id="options-form" class="stack">
+            <label class="toggle">
+              <input id="opt-fast-mode" type="checkbox" />
+              <span>
+                <strong>默认开启 Fast 模式</strong>
+                <small>调用方未指定 service_tier 时默认使用 serviceTier='fast'</small>
+              </span>
+            </label>
+            <label class="toggle">
+              <input id="opt-ultra-effort" type="checkbox" />
+              <span>
+                <strong>默认 Ultra 思考等级</strong>
+                <small>调用方未指定思考等级时默认使用 effort='ultra'</small>
+              </span>
+            </label>
+            <label class="toggle">
+              <input id="opt-reasoning-summary" type="checkbox" />
+              <span>
+                <strong>流式输出思考摘要</strong>
+                <small>实时透传 ThreadService/Attach 的思考摘要增量</small>
+              </span>
+            </label>
+            <label class="toggle">
+              <input id="opt-warm-pool" type="checkbox" />
+              <span>
+                <strong>预热空闲 aeon_child 线程</strong>
+                <small>降低首字响应延迟，严格按模型/档位隔离</small>
+              </span>
+            </label>
+            <div class="row">
+              <button id="btn-save-options" class="btn btn-primary" type="submit">保存选项</button>
+            </div>
+          </form>
+
+          <div class="info-box endpoint-box">
+            <div class="kv"><span>Base URL</span><code id="ep-base">-</code></div>
+            <div class="kv"><span>OpenAI Responses</span><code>POST /v1/responses</code></div>
+            <div class="kv"><span>OpenAI Chat</span><code>POST /v1/chat/completions</code></div>
+            <div class="kv"><span>Anthropic Messages</span><code>POST /v1/messages</code></div>
+            <div class="kv"><span>Images API</span><code>POST /v1/images/generations</code></div>
+            <div class="kv"><span>鉴权头</span><code>Authorization: Bearer &lt;GATEWAY_API_KEY&gt;</code></div>
+          </div>
+        </section>
+
+        <!-- 模型与对话测试台 -->
+        <section class="card card-wide">
+          <div class="card-head">
+            <h2>3. 模型目录与实时协议测试</h2>
+            <button id="btn-load-models" class="btn btn-ghost btn-sm" type="button">拉取模型列表</button>
+          </div>
+
+          <form id="test-form" class="stack">
+            <div class="form-row">
+              <label class="field">
+                <span>模型</span>
+                <select id="test-model"></select>
+              </label>
+              <label class="field">
+                <span>接口协议</span>
+                <select id="test-protocol">
+                  <option value="responses">OpenAI Responses (/v1/responses)</option>
+                  <option value="chat">OpenAI Chat (/v1/chat/completions)</option>
+                  <option value="anthropic">Anthropic Messages (/v1/messages)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>速度档位</span>
+                <select id="test-tier">
+                  <option value="">默认 (继承网关选项)</option>
+                  <option value="fast">fast (priority)</option>
+                  <option value="ultrafast">ultrafast</option>
+                  <option value="flex">flex</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>测试提示词</span>
+              <textarea id="test-prompt" rows="3" placeholder="你好，请用一句话回复确认连接正常。">你好，请用一句话回复确认连接正常。</textarea>
+            </label>
+            <div class="row">
+              <button id="btn-run-test" class="btn btn-primary" type="submit">发送测试请求</button>
+              <span id="test-meta" class="muted"></span>
+            </div>
+          </form>
+
+          <pre id="test-output" class="output-box">等待发送测试请求...</pre>
+        </section>
+      </main>
+    </div>
+    <script src="/ui/app.js" defer></script>
+  </body>
+</html>

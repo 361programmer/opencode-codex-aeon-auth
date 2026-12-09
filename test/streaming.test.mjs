@@ -536,3 +536,113 @@ test("freeform custom tools stream custom_tool_call events and resume from custo
   assert.equal(responds[0].request.requestId, "custom:req:1")
   assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
 })
+
+test("additional_tools -> namespace -> custom tools stream custom_tool_call with namespace and resume cleanly", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-1" }
+  const enc = new TextEncoder()
+  const calls = []
+  let attachCount = 0
+  const fetchImpl = async (_url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {}
+    calls.push(body)
+    if (body.method === RPC_METHODS.PREWARM) {
+      return Response.json({ serviceTier: { null: {} }, thread: { id: "thread-add-tools", model: body.request.model } })
+    }
+    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+      return Response.json({ turn: { id: "turn-1", status: "TURN_STATUS_IN_PROGRESS" } })
+    }
+    if (body.method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
+      return Response.json({})
+    }
+    if (body.method === RPC_METHODS.ATTACH) {
+      attachCount += 1
+      const frames =
+        attachCount === 1
+          ? [
+              { result: { notification: { turnStarted: { params: { turn: { id: "turn-1" } } } } } },
+              {
+                result: {
+                  serverRequest: {
+                    itemToolCall: {
+                      id: { string: "ns-custom:1" },
+                      params: {
+                        turnId: "turn-1",
+                        callId: "call-ns-exec-1",
+                        namespace: "codex_host",
+                        tool: "exec",
+                        arguments: { input: "cat 源码位置.txt" },
+                      },
+                    },
+                  },
+                },
+              },
+            ]
+          : [
+              { result: { notification: { itemAgentMessageDelta: { params: { turnId: "turn-1", delta: "FILE_CONTENT" } } } } },
+              { result: { notification: { turnCompleted: { params: { turn: { id: "turn-1", status: "TURN_STATUS_COMPLETED" } } } } } },
+            ]
+      const stream = new ReadableStream({
+        start(ctrl) {
+          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
+          if (attachCount > 1) {
+            ctrl.close()
+          } else {
+            init.signal?.addEventListener("abort", () => {
+              try {
+                ctrl.error(new DOMException("Aborted", "AbortError"))
+              } catch {}
+            })
+          }
+        },
+      })
+      return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+    }
+    return Response.json({})
+  }
+
+  const mgr = new AeonChildSessionManager()
+  const additionalToolsItem = {
+    type: "additional_tools",
+    tools: [
+      {
+        type: "namespace",
+        name: "codex_host",
+        description: "Local host tools",
+        tools: [{ type: "custom", name: "exec", format: { type: "text" } }],
+      },
+    ],
+  }
+
+  const req1 = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    instructions: "Codex CLI",
+    input: [additionalToolsItem, { role: "user", content: [{ type: "input_text", text: "What is in the file?" }] }],
+    stream: true,
+  })
+  const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false, toolCallSettleMs: 10 })
+  const sse1 = await res1.text()
+  assert.match(sse1, /"type":"custom_tool_call"/)
+  assert.match(sse1, /"namespace":"codex_host"/)
+  assert.match(sse1, /"name":"exec"/)
+  assert.match(sse1, /"input":"cat 源码位置\.txt"/)
+
+  const prewarm = calls.find((c) => c.method === RPC_METHODS.PREWARM)
+  assert.equal(prewarm.request.dynamicTools.values[0].namespace.name, "codex_host")
+  assert.equal(prewarm.request.dynamicTools.values[0].namespace.tools.values[0].function.name, "exec")
+
+  const req2 = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    instructions: "Codex CLI",
+    input: [
+      additionalToolsItem,
+      { role: "user", content: [{ type: "input_text", text: "What is in the file?" }] },
+      { type: "custom_tool_call", call_id: "call-ns-exec-1", namespace: "codex_host", name: "exec", input: "cat 源码位置.txt" },
+      { type: "custom_tool_call_output", call_id: "call-ns-exec-1", output: "src/main.rs" },
+    ],
+    stream: false,
+  })
+  const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  const json2 = await res2.json()
+  assert.equal(json2.output_text, "FILE_CONTENT")
+  assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
+})
