@@ -20,6 +20,7 @@ const VIRTUAL_ORIGIN = "https://codex-cloud-backend.chatgpt.com"
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000
 const LOGIN_RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const API_RATE_LIMIT = { windowMs: 60_000, max: 300 }
+const MAX_RECENT_STATS = 100
 
 const CSP_POLICY = [
   "default-src 'none'",
@@ -55,8 +56,8 @@ export function defaultStatePath() {
   return path.join(os.homedir(), ".config", "opencode-codex-aeon-auth", "gateway-state.json")
 }
 
-export function generateApiKey() {
-  return `ocae_${crypto.randomBytes(24).toString("hex")}`
+export function generateApiKey(prefix = "ocae") {
+  return `${prefix}_${crypto.randomBytes(24).toString("hex")}`
 }
 
 export function maskSecret(secret) {
@@ -91,6 +92,76 @@ function parseBoolEnv(name, fallback) {
   if (v === "1" || v === "true" || v === "yes" || v === "on") return true
   if (v === "0" || v === "false" || v === "no" || v === "off") return false
   return fallback
+}
+
+function emptyAccountStats() {
+  return {
+    totalRequests: 0,
+    successRequests: 0,
+    errorRequests: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0,
+    totalLatencyMs: 0,
+    lastUsedAt: null,
+    lastModel: "",
+    lastError: "",
+  }
+}
+
+function emptyGlobalStats() {
+  return {
+    totalRequests: 0,
+    successRequests: 0,
+    errorRequests: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0,
+    totalLatencyMs: 0,
+    byModel: {},
+    recent: [],
+  }
+}
+
+function normalizeUsageNumbers(raw) {
+  if (!raw || typeof raw !== "object") {
+    return {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 0,
+    }
+  }
+  const inputTokens = Number(raw.input_tokens ?? raw.prompt_tokens ?? raw.inputTokens ?? 0) || 0
+  const cachedInputTokens =
+    Number(
+      raw.input_tokens_details?.cached_tokens ??
+        raw.prompt_tokens_details?.cached_tokens ??
+        raw.cache_read_input_tokens ??
+        raw.cachedInputTokens ??
+        0,
+    ) || 0
+  const outputTokens = Number(raw.output_tokens ?? raw.completion_tokens ?? raw.outputTokens ?? 0) || 0
+  const reasoningOutputTokens =
+    Number(
+      raw.output_tokens_details?.reasoning_tokens ??
+        raw.completion_tokens_details?.reasoning_tokens ??
+        raw.reasoningOutputTokens ??
+        0,
+    ) || 0
+  const totalTokens = Number(raw.total_tokens ?? raw.totalTokens ?? inputTokens + outputTokens) || 0
+  return {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens,
+  }
 }
 
 class SlidingWindowRateLimiter {
@@ -264,10 +335,50 @@ export class GatewayStateStore {
     this.state = this._load()
   }
 
+  _normalizeAccount(raw) {
+    if (!raw || typeof raw !== "object") return null
+    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : crypto.randomUUID()
+    const callerKey =
+      typeof raw.callerKey === "string" && raw.callerKey.trim() ? raw.callerKey.trim() : generateApiKey("ocae_key")
+    const auth = raw.auth && typeof raw.auth === "object" ? raw.auth : null
+    const md = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
+    const fallbackLabel = md.email || auth?.accountId || md.accountId || `account-${id.slice(0, 6)}`
+    const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim().slice(0, 64) : String(fallbackLabel).slice(0, 64)
+    const rawStats = raw.stats && typeof raw.stats === "object" ? raw.stats : {}
+    const stats = {
+      ...emptyAccountStats(),
+      totalRequests: Number(rawStats.totalRequests || 0) || 0,
+      successRequests: Number(rawStats.successRequests || 0) || 0,
+      errorRequests: Number(rawStats.errorRequests || 0) || 0,
+      inputTokens: Number(rawStats.inputTokens || 0) || 0,
+      cachedInputTokens: Number(rawStats.cachedInputTokens || 0) || 0,
+      outputTokens: Number(rawStats.outputTokens || 0) || 0,
+      reasoningOutputTokens: Number(rawStats.reasoningOutputTokens || 0) || 0,
+      totalTokens: Number(rawStats.totalTokens || 0) || 0,
+      totalLatencyMs: Number(rawStats.totalLatencyMs || 0) || 0,
+      lastUsedAt: typeof rawStats.lastUsedAt === "string" ? rawStats.lastUsedAt : null,
+      lastModel: typeof rawStats.lastModel === "string" ? rawStats.lastModel : "",
+      lastError: typeof rawStats.lastError === "string" ? rawStats.lastError : "",
+    }
+    return {
+      id,
+      label,
+      callerKey,
+      enabled: raw.enabled !== false,
+      auth,
+      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+      updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+      stats,
+    }
+  }
+
   _load() {
     const defaults = {
-      version: 1,
-      apiKey: this.apiKeyOverride || generateApiKey(),
+      version: 2,
+      apiKey: this.apiKeyOverride || generateApiKey("ocae"),
+      defaultAccountId: "",
+      accounts: [],
+      stats: emptyGlobalStats(),
       options: {
         fast_mode: parseBoolEnv("GATEWAY_FAST_MODE", false),
         ultra_effort: parseBoolEnv("GATEWAY_ULTRA_EFFORT", false),
@@ -282,19 +393,65 @@ export class GatewayStateStore {
       if (fs.existsSync(this.filePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"))
         const opts = parsed?.options && typeof parsed.options === "object" ? parsed.options : {}
+        const accounts = Array.isArray(parsed?.accounts)
+          ? parsed.accounts.map((a) => this._normalizeAccount(a)).filter(Boolean)
+          : []
+
+        let migrated = false
+        // Migrate legacy v1 single `auth` record into multi-account list automatically.
+        if (accounts.length === 0 && parsed?.auth && typeof parsed.auth === "object" && (parsed.auth.access || parsed.auth.key)) {
+          const acct = this._normalizeAccount({
+            label: parsed.auth.metadata?.email || parsed.auth.accountId || "default",
+            auth: parsed.auth,
+            enabled: true,
+          })
+          if (acct) {
+            accounts.push(acct)
+            migrated = true
+          }
+        }
+
+        let defaultAccountId = typeof parsed?.defaultAccountId === "string" ? parsed.defaultAccountId.trim() : ""
+        if (!defaultAccountId || !accounts.some((a) => a.id === defaultAccountId)) {
+          defaultAccountId = accounts.find((a) => a.enabled)?.id || accounts[0]?.id || ""
+        }
+
+        const rawStats = parsed?.stats && typeof parsed.stats === "object" ? parsed.stats : {}
+        const stats = {
+          ...emptyGlobalStats(),
+          totalRequests: Number(rawStats.totalRequests || 0) || 0,
+          successRequests: Number(rawStats.successRequests || 0) || 0,
+          errorRequests: Number(rawStats.errorRequests || 0) || 0,
+          inputTokens: Number(rawStats.inputTokens || 0) || 0,
+          cachedInputTokens: Number(rawStats.cachedInputTokens || 0) || 0,
+          outputTokens: Number(rawStats.outputTokens || 0) || 0,
+          reasoningOutputTokens: Number(rawStats.reasoningOutputTokens || 0) || 0,
+          totalTokens: Number(rawStats.totalTokens || 0) || 0,
+          totalLatencyMs: Number(rawStats.totalLatencyMs || 0) || 0,
+          byModel: rawStats.byModel && typeof rawStats.byModel === "object" ? rawStats.byModel : {},
+          recent: Array.isArray(rawStats.recent) ? rawStats.recent.slice(-MAX_RECENT_STATS) : [],
+        }
+
         const merged = {
-          version: 1,
-          apiKey: this.apiKeyOverride || (typeof parsed?.apiKey === "string" && parsed.apiKey.trim() ? parsed.apiKey.trim() : defaults.apiKey),
+          version: 2,
+          apiKey:
+            this.apiKeyOverride ||
+            (typeof parsed?.apiKey === "string" && parsed.apiKey.trim() ? parsed.apiKey.trim() : defaults.apiKey),
+          defaultAccountId,
+          accounts,
+          stats,
           options: {
             fast_mode: typeof opts.fast_mode === "boolean" ? opts.fast_mode : defaults.options.fast_mode,
             ultra_effort: typeof opts.ultra_effort === "boolean" ? opts.ultra_effort : defaults.options.ultra_effort,
-            reasoning_summary: typeof opts.reasoning_summary === "boolean" ? opts.reasoning_summary : defaults.options.reasoning_summary,
-            warm_thread_pool: typeof opts.warm_thread_pool === "boolean" ? opts.warm_thread_pool : defaults.options.warm_thread_pool,
+            reasoning_summary:
+              typeof opts.reasoning_summary === "boolean" ? opts.reasoning_summary : defaults.options.reasoning_summary,
+            warm_thread_pool:
+              typeof opts.warm_thread_pool === "boolean" ? opts.warm_thread_pool : defaults.options.warm_thread_pool,
           },
-          auth: parsed?.auth && typeof parsed.auth === "object" ? parsed.auth : null,
+          auth: null,
           updatedAt: parsed?.updatedAt || defaults.updatedAt,
         }
-        if (!parsed?.apiKey && !this.apiKeyOverride) {
+        if (migrated || !parsed?.apiKey && !this.apiKeyOverride) {
           this._save(merged)
         }
         return merged
@@ -334,13 +491,131 @@ export class GatewayStateStore {
     return this.apiKeyOverride || this.state.apiKey
   }
 
+  listAccounts() {
+    return this.state.accounts
+  }
+
+  getAccountById(id) {
+    if (!id) return null
+    return this.state.accounts.find((a) => a.id === id) || null
+  }
+
+  findAccountByCallerKey(key) {
+    if (!key) return null
+    for (const acct of this.state.accounts) {
+      if (constantTimeMatch(key, acct.callerKey)) {
+        return acct
+      }
+    }
+    return null
+  }
+
+  getDefaultAccount() {
+    if (this.state.defaultAccountId) {
+      const def = this.getAccountById(this.state.defaultAccountId)
+      if (def && def.enabled) return def
+    }
+    return this.state.accounts.find((a) => a.enabled) || this.state.accounts[0] || null
+  }
+
+  getAccountAuth(accountId) {
+    const acct = this.getAccountById(accountId)
+    return acct?.auth || null
+  }
+
+  setAccountAuth(accountId, authObj) {
+    const acct = this.getAccountById(accountId)
+    if (!acct) return null
+    acct.auth = authObj
+    acct.updatedAt = new Date().toISOString()
+    this._save()
+    return acct
+  }
+
+  upsertAccount({ accountId = "", label = "", auth, setDefault = false }) {
+    const now = new Date().toISOString()
+    if (accountId) {
+      const existing = this.getAccountById(accountId)
+      if (!existing) return null
+      if (label) existing.label = String(label).trim().slice(0, 64)
+      if (auth) existing.auth = auth
+      existing.updatedAt = now
+      if (setDefault) this.state.defaultAccountId = existing.id
+      this._save()
+      return existing
+    }
+
+    const md = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
+    const defaultLabel = md.email || auth?.accountId || md.accountId || `account-${this.state.accounts.length + 1}`
+    const cleanLabel = (label && String(label).trim()) || String(defaultLabel)
+    const acct = this._normalizeAccount({
+      id: crypto.randomUUID(),
+      label: cleanLabel.slice(0, 64),
+      callerKey: generateApiKey("ocae_key"),
+      enabled: true,
+      auth,
+      createdAt: now,
+      updatedAt: now,
+    })
+    this.state.accounts.push(acct)
+    if (setDefault || !this.state.defaultAccountId || this.state.accounts.length === 1) {
+      this.state.defaultAccountId = acct.id
+    }
+    this._save()
+    return acct
+  }
+
+  updateAccount(accountId, patch = {}) {
+    const acct = this.getAccountById(accountId)
+    if (!acct) return null
+    if (typeof patch.label === "string" && patch.label.trim()) {
+      acct.label = patch.label.trim().slice(0, 64)
+    }
+    if (typeof patch.enabled === "boolean") {
+      acct.enabled = patch.enabled
+    }
+    if (patch.isDefault === true) {
+      this.state.defaultAccountId = acct.id
+    }
+    acct.updatedAt = new Date().toISOString()
+    if (!this.getAccountById(this.state.defaultAccountId)?.enabled) {
+      this.state.defaultAccountId = this.state.accounts.find((a) => a.enabled)?.id || this.state.accounts[0]?.id || ""
+    }
+    this._save()
+    return acct
+  }
+
+  rotateAccountKey(accountId) {
+    const acct = this.getAccountById(accountId)
+    if (!acct) return null
+    acct.callerKey = generateApiKey("ocae_key")
+    acct.updatedAt = new Date().toISOString()
+    this._save()
+    return acct
+  }
+
+  deleteAccount(accountId) {
+    const idx = this.state.accounts.findIndex((a) => a.id === accountId)
+    if (idx < 0) return false
+    this.state.accounts.splice(idx, 1)
+    if (this.state.defaultAccountId === accountId) {
+      this.state.defaultAccountId = this.state.accounts.find((a) => a.enabled)?.id || this.state.accounts[0]?.id || ""
+    }
+    this._save()
+    return true
+  }
+
+  // Legacy compatibility helpers for callers expecting single auth
   getAuth() {
-    return this.state.auth
+    return this.getDefaultAccount()?.auth || null
   }
 
   setAuth(authObj) {
-    this.state.auth = authObj
-    this._save()
+    const def = this.getDefaultAccount()
+    if (def) {
+      return this.setAccountAuth(def.id, authObj)
+    }
+    return this.upsertAccount({ auth: authObj, setDefault: true })
   }
 
   getOption(key, fallback) {
@@ -359,6 +634,105 @@ export class GatewayStateStore {
     }
     this._save()
     return { ...this.state.options }
+  }
+
+  recordRequestStats({
+    accountId = "",
+    accountLabel = "",
+    keySource = "admin",
+    path: reqPath = "",
+    model = "",
+    status = 200,
+    latencyMs = 0,
+    usage = null,
+    error = "",
+  }) {
+    const ok = status >= 200 && status < 400 && !error
+    const u = normalizeUsageNumbers(usage)
+    const gs = this.state.stats
+    gs.totalRequests += 1
+    if (ok) gs.successRequests += 1
+    else gs.errorRequests += 1
+    gs.inputTokens += u.inputTokens
+    gs.cachedInputTokens += u.cachedInputTokens
+    gs.outputTokens += u.outputTokens
+    gs.reasoningOutputTokens += u.reasoningOutputTokens
+    gs.totalTokens += u.totalTokens
+    gs.totalLatencyMs += Math.max(0, Number(latencyMs || 0) || 0)
+
+    const modelKey = String(model || "unknown").trim() || "unknown"
+    if (!gs.byModel[modelKey]) {
+      gs.byModel[modelKey] = {
+        requests: 0,
+        success: 0,
+        error: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+        totalTokens: 0,
+      }
+    }
+    const ms = gs.byModel[modelKey]
+    ms.requests += 1
+    if (ok) ms.success += 1
+    else ms.error += 1
+    ms.inputTokens += u.inputTokens
+    ms.cachedInputTokens += u.cachedInputTokens
+    ms.outputTokens += u.outputTokens
+    ms.reasoningOutputTokens += u.reasoningOutputTokens
+    ms.totalTokens += u.totalTokens
+
+    const nowIso = new Date().toISOString()
+    gs.recent.push({
+      at: nowIso,
+      accountId: accountId || "",
+      accountLabel: accountLabel || (keySource === "local-fallback" ? "local(~/.codex)" : "default"),
+      keySource,
+      path: reqPath,
+      model: modelKey,
+      status,
+      latencyMs: Math.round(Math.max(0, Number(latencyMs || 0) || 0)),
+      inputTokens: u.inputTokens,
+      cachedInputTokens: u.cachedInputTokens,
+      outputTokens: u.outputTokens,
+      reasoningOutputTokens: u.reasoningOutputTokens,
+      totalTokens: u.totalTokens,
+      ...(error ? { error: String(error).slice(0, 160) } : {}),
+    })
+    if (gs.recent.length > MAX_RECENT_STATS) {
+      gs.recent = gs.recent.slice(-MAX_RECENT_STATS)
+    }
+
+    if (accountId) {
+      const acct = this.getAccountById(accountId)
+      if (acct) {
+        const as = acct.stats
+        as.totalRequests += 1
+        if (ok) as.successRequests += 1
+        else as.errorRequests += 1
+        as.inputTokens += u.inputTokens
+        as.cachedInputTokens += u.cachedInputTokens
+        as.outputTokens += u.outputTokens
+        as.reasoningOutputTokens += u.reasoningOutputTokens
+        as.totalTokens += u.totalTokens
+        as.totalLatencyMs += Math.max(0, Number(latencyMs || 0) || 0)
+        as.lastUsedAt = nowIso
+        as.lastModel = modelKey
+        if (!ok && error) as.lastError = String(error).slice(0, 160)
+        else if (ok) as.lastError = ""
+      }
+    }
+
+    this._save()
+  }
+
+  resetStats() {
+    this.state.stats = emptyGlobalStats()
+    for (const acct of this.state.accounts) {
+      acct.stats = emptyAccountStats()
+    }
+    this._save()
   }
 }
 
@@ -438,7 +812,19 @@ function normalizeGatewayPath(pathname) {
   return null
 }
 
-async function pipeWebResponse(webRes, nodeRes) {
+function mergeUsageSnapshot(target, candidate) {
+  if (!candidate || typeof candidate !== "object") return target
+  const norm = normalizeUsageNumbers(candidate)
+  return {
+    inputTokens: Math.max(target?.inputTokens || 0, norm.inputTokens),
+    cachedInputTokens: Math.max(target?.cachedInputTokens || 0, norm.cachedInputTokens),
+    outputTokens: Math.max(target?.outputTokens || 0, norm.outputTokens),
+    reasoningOutputTokens: Math.max(target?.reasoningOutputTokens || 0, norm.reasoningOutputTokens),
+    totalTokens: Math.max(target?.totalTokens || 0, norm.totalTokens),
+  }
+}
+
+async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
   const outHeaders = { ...SECURITY_HEADERS }
   webRes.headers.forEach((value, key) => {
     const lower = key.toLowerCase()
@@ -449,17 +835,111 @@ async function pipeWebResponse(webRes, nodeRes) {
 
   if (!webRes.body) {
     nodeRes.end()
+    onFinish?.({ status: webRes.status, usage: null, error: webRes.ok ? "" : `HTTP ${webRes.status}` })
     return
   }
 
+  const ct = String(webRes.headers.get("content-type") || "").toLowerCase()
+  const isSse = ct.includes("text/event-stream")
+  const isJson = ct.includes("application/json")
+  let sseTail = ""
+  const jsonChunks = []
+  let jsonBytes = 0
+  let capturedUsage = null
+  let capturedError = ""
+  let finished = false
+
+  const emitFinish = () => {
+    if (finished) return
+    finished = true
+    if (isJson && jsonChunks.length > 0) {
+      try {
+        const parsed = JSON.parse(Buffer.concat(jsonChunks).toString("utf8"))
+        if (parsed?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, parsed.usage)
+        if (!webRes.ok && parsed?.error?.message) capturedError = String(parsed.error.message)
+      } catch {}
+    }
+    if (!webRes.ok && !capturedError) capturedError = `HTTP ${webRes.status}`
+    onFinish?.({ status: webRes.status, usage: capturedUsage, error: capturedError })
+  }
+
+  const processSseLine = (line) => {
+    if (!line.startsWith("data:")) return
+    const payload = line.slice(5).trim()
+    if (!payload || payload === "[DONE]" || (!payload.includes("usage") && !payload.includes('"error"'))) return
+    try {
+      const obj = JSON.parse(payload)
+      if (obj?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.usage)
+      if (obj?.response?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.response.usage)
+      if (obj?.message?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.message.usage)
+      if (obj?.type === "error" && (obj?.message || obj?.error?.message)) {
+        capturedError = String(obj.message || obj.error?.message)
+      }
+    } catch {}
+  }
+
   const readable = Readable.fromWeb(webRes.body)
-  readable.on("error", () => {
+  readable.on("data", (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    if (isSse) {
+      sseTail += buf.toString("utf8")
+      let nl
+      while ((nl = sseTail.indexOf("\n")) !== -1) {
+        const line = sseTail.slice(0, nl).trim()
+        sseTail = sseTail.slice(nl + 1)
+        processSseLine(line)
+      }
+    } else if (isJson && jsonBytes < 1024 * 1024) {
+      jsonChunks.push(buf)
+      jsonBytes += buf.length
+    }
+  })
+  readable.on("end", () => {
+    if (isSse && sseTail.trim()) {
+      processSseLine(sseTail.trim())
+      sseTail = ""
+    }
+    emitFinish()
+  })
+  readable.on("error", (err) => {
+    capturedError = capturedError || err?.message || "Upstream stream error"
+    emitFinish()
     if (!nodeRes.writableEnded) nodeRes.end()
   })
   nodeRes.on("close", () => {
     readable.destroy()
+    emitFinish()
   })
   readable.pipe(nodeRes)
+}
+
+function summarizeAccount(acct, defaultAccountId) {
+  const md = acct?.auth?.metadata && typeof acct.auth.metadata === "object" ? acct.auth.metadata : {}
+  const email = md.email || ""
+  const accountId = acct?.auth?.accountId || md.accountId || ""
+  const plan = md.plan || ""
+  const expires = Number(acct?.auth?.expires || 0)
+  const owned = Boolean(acct?.auth?.refresh)
+  return {
+    id: acct.id,
+    label: acct.label,
+    callerKeyMasked: maskSecret(acct.callerKey),
+    enabled: Boolean(acct.enabled),
+    isDefault: acct.id === defaultAccountId,
+    createdAt: acct.createdAt,
+    updatedAt: acct.updatedAt,
+    upstream: acct.auth
+      ? {
+          signedIn: true,
+          accountId,
+          emailMasked: maskEmail(email),
+          plan,
+          expires,
+          owned,
+        }
+      : { signedIn: false },
+    stats: { ...acct.stats },
+  }
 }
 
 export async function createGatewayServer({
@@ -478,43 +958,86 @@ export async function createGatewayServer({
     if (recentDebug.length > 20) recentDebug.shift()
   }
 
-  const client = {
-    auth: {
-      async set({ path: p, body }) {
-        if (p?.id === PROVIDER_ID && body && typeof body === "object") {
-          store.setAuth(body)
-        }
-      },
-    },
-  }
-
   const magpie = {
     option(_providerId, key) {
       return store.getOption(key, undefined)
     },
   }
 
-  const plugin = await pluginFactory({ client, magpie })
-  const getAuth = async () => store.getAuth()
+  // Admin / shared plugin instance (used for auth.import and fallback when no account specified)
+  const sharedPlugin = await pluginFactory({
+    client: {
+      auth: {
+        async set({ path: p, body }) {
+          if (p?.id === PROVIDER_ID && body && typeof body === "object") {
+            store.setAuth(body)
+          }
+        },
+      },
+    },
+    magpie,
+  })
 
-  let cachedLoader = null
-  const ensureLoader = async () => {
-    if (cachedLoader && typeof cachedLoader.fetch === "function") {
-      return cachedLoader
+  // Isolated per-account plugin & loader cache so token refreshes and credentials never leak across accounts.
+  const accountContexts = new Map()
+  const getAccountLoader = async (account) => {
+    const acctId = account.id
+    if (!store.getAccountAuth(acctId)) return null
+    let ctx = accountContexts.get(acctId)
+    if (!ctx) {
+      const acctPlugin = await pluginFactory({
+        client: {
+          auth: {
+            async set({ path: p, body }) {
+              if (p?.id === PROVIDER_ID && body && typeof body === "object") {
+                store.setAccountAuth(acctId, body)
+              }
+            },
+          },
+        },
+        magpie,
+      })
+      ctx = { plugin: acctPlugin, loader: null }
+      accountContexts.set(acctId, ctx)
     }
-    const loaded = await plugin.auth.loader(getAuth)
+    if (ctx.loader && typeof ctx.loader.fetch === "function") {
+      return ctx.loader
+    }
+    const loaded = await ctx.plugin.auth.loader(async () => store.getAccountAuth(acctId))
     if (loaded && typeof loaded.fetch === "function") {
-      cachedLoader = loaded
-      return cachedLoader
+      ctx.loader = loaded
+      return ctx.loader
     }
     return null
+  }
+
+  let fallbackLoader = null
+  const getFallbackLoader = async () => {
+    if (fallbackLoader && typeof fallbackLoader.fetch === "function") {
+      return fallbackLoader
+    }
+    const loaded = await sharedPlugin.auth.loader(async () => store.getAuth())
+    if (loaded && typeof loaded.fetch === "function") {
+      fallbackLoader = loaded
+      return fallbackLoader
+    }
+    return null
+  }
+
+  const invalidateAccountCache = (accountId) => {
+    if (accountId) accountContexts.delete(accountId)
+    fallbackLoader = null
   }
 
   const authenticateRequest = (req, method) => {
     const callerKey = extractCallerKey(req)
     if (callerKey) {
       if (constantTimeMatch(callerKey, store.getApiKey())) {
-        return { ok: true, mode: "apiKey" }
+        return { ok: true, mode: "admin" }
+      }
+      const matchedAcct = store.findAccountByCallerKey(callerKey)
+      if (matchedAcct) {
+        return { ok: true, mode: "account", account: matchedAcct }
       }
       return { ok: false, status: 401, message: "Unauthorized: invalid API key" }
     }
@@ -552,18 +1075,22 @@ export async function createGatewayServer({
     res.on("close", onClose)
 
     try {
-      // Static Web UI assets
       if (method === "GET" && Object.prototype.hasOwnProperty.call(UI_ASSETS, pathname)) {
         return sendAsset(res, UI_ASSETS[pathname])
       }
 
       if (method === "GET" && pathname === "/health") {
-        const stored = store.getAuth()
-        const resolved = await resolveUpstreamCredential(stored, { allowLocalFallback: true, fetchImpl, signal: reqAbort.signal }).catch(() => null)
+        const defAcct = store.getDefaultAccount()
+        const resolved = await resolveUpstreamCredential(defAcct?.auth || null, {
+          allowLocalFallback: store.listAccounts().length === 0,
+          fetchImpl,
+          signal: reqAbort.signal,
+        }).catch(() => null)
         return sendJson(res, 200, {
           ok: true,
           service: "opencode-codex-aeon-auth",
           provider: PROVIDER_ID,
+          accountCount: store.listAccounts().length,
           signedIn: Boolean(resolved?.accessToken),
         })
       }
@@ -641,13 +1168,28 @@ export async function createGatewayServer({
         )
       }
 
+      // Per-account caller keys are strictly scoped to inference (/v1/*) endpoints only.
+      if (pathname.startsWith("/admin/")) {
+        if (authCheck.mode === "account") {
+          return sendJson(res, 403, {
+            error: { message: "Forbidden: admin privileges required", type: "permission_error" },
+          })
+        }
+      }
+
       if (method === "GET" && pathname === "/admin/status") {
-        const stored = store.getAuth()
-        const resolved = await resolveUpstreamCredential(stored, { allowLocalFallback: true, fetchImpl, signal: reqAbort.signal }).catch(() => null)
+        const defAcct = store.getDefaultAccount()
+        const resolved = await resolveUpstreamCredential(defAcct?.auth || null, {
+          allowLocalFallback: store.listAccounts().length === 0,
+          fetchImpl,
+          signal: reqAbort.signal,
+        }).catch(() => null)
         return sendJson(res, 200, {
           ok: true,
           provider: PROVIDER_ID,
           options: { ...store.state.options },
+          defaultAccountId: store.state.defaultAccountId,
+          accountCount: store.listAccounts().length,
           upstream: resolved
             ? {
                 signedIn: true,
@@ -661,12 +1203,132 @@ export async function createGatewayServer({
         })
       }
 
+      if (method === "GET" && pathname === "/admin/accounts") {
+        const list = store.listAccounts().map((a) => summarizeAccount(a, store.state.defaultAccountId))
+        return sendJson(res, 200, {
+          ok: true,
+          defaultAccountId: store.state.defaultAccountId,
+          accounts: list,
+        })
+      }
+
+      if (method === "POST" && pathname === "/admin/accounts/reveal-key") {
+        const raw = await readRequestBody(req, 16 * 1024)
+        let body
+        try {
+          body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
+        } catch {
+          return sendJson(res, 400, { error: { message: "Invalid JSON body", type: "invalid_request_error" } })
+        }
+        const acct = store.getAccountById(String(body.accountId || "").trim())
+        if (!acct) {
+          return sendJson(res, 404, { error: { message: "Account not found", type: "not_found_error" } })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          accountId: acct.id,
+          callerKey: acct.callerKey,
+        })
+      }
+
+      if (method === "POST" && pathname === "/admin/accounts/update") {
+        const raw = await readRequestBody(req, 32 * 1024)
+        let body
+        try {
+          body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
+        } catch {
+          return sendJson(res, 400, { error: { message: "Invalid JSON body", type: "invalid_request_error" } })
+        }
+        const acct = store.updateAccount(String(body.accountId || "").trim(), {
+          label: body.label,
+          enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+          isDefault: body.isDefault === true,
+        })
+        if (!acct) {
+          return sendJson(res, 404, { error: { message: "Account not found", type: "not_found_error" } })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          account: summarizeAccount(acct, store.state.defaultAccountId),
+        })
+      }
+
+      if (method === "POST" && pathname === "/admin/accounts/rotate-key") {
+        const raw = await readRequestBody(req, 16 * 1024)
+        let body
+        try {
+          body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
+        } catch {
+          return sendJson(res, 400, { error: { message: "Invalid JSON body", type: "invalid_request_error" } })
+        }
+        const acct = store.rotateAccountKey(String(body.accountId || "").trim())
+        if (!acct) {
+          return sendJson(res, 404, { error: { message: "Account not found", type: "not_found_error" } })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          accountId: acct.id,
+          callerKey: acct.callerKey,
+          callerKeyMasked: maskSecret(acct.callerKey),
+        })
+      }
+
+      if (method === "POST" && pathname === "/admin/accounts/delete") {
+        const raw = await readRequestBody(req, 16 * 1024)
+        let body
+        try {
+          body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
+        } catch {
+          return sendJson(res, 400, { error: { message: "Invalid JSON body", type: "invalid_request_error" } })
+        }
+        const targetId = String(body.accountId || "").trim()
+        const deleted = store.deleteAccount(targetId)
+        if (!deleted) {
+          return sendJson(res, 404, { error: { message: "Account not found", type: "not_found_error" } })
+        }
+        invalidateAccountCache(targetId)
+        return sendJson(res, 200, { ok: true, defaultAccountId: store.state.defaultAccountId })
+      }
+
       if (method === "GET" && pathname === "/admin/auth/usage") {
-        const usage = await plugin.auth.usage(getAuth, undefined, { signal: reqAbort.signal })
+        const qId = String(urlObj.searchParams.get("accountId") || "").trim()
+        const targetAcct = qId ? store.getAccountById(qId) : store.getDefaultAccount()
+        if (qId && !targetAcct) {
+          return sendJson(res, 404, { error: { message: "Account not found", type: "not_found_error" } })
+        }
+        const usage = await sharedPlugin.auth.usage(
+          async () => targetAcct?.auth || null,
+          undefined,
+          { signal: reqAbort.signal },
+        )
         return sendJson(res, 200, {
           ...usage,
           ...(usage?.user ? { user: maskEmail(usage.user) } : {}),
         })
+      }
+
+      if (method === "GET" && pathname === "/admin/stats") {
+        const accounts = store.listAccounts().map((a) => ({
+          id: a.id,
+          label: a.label,
+          enabled: a.enabled,
+          isDefault: a.id === store.state.defaultAccountId,
+          callerKeyMasked: maskSecret(a.callerKey),
+          stats: { ...a.stats },
+        }))
+        return sendJson(res, 200, {
+          ok: true,
+          stats: {
+            ...store.state.stats,
+            recent: [...store.state.stats.recent].reverse(),
+          },
+          accounts,
+        })
+      }
+
+      if (method === "POST" && pathname === "/admin/stats/reset") {
+        store.resetStats()
+        return sendJson(res, 200, { ok: true })
       }
 
       if (method === "GET" && pathname === "/admin/debug/recent") {
@@ -685,7 +1347,7 @@ export async function createGatewayServer({
         return sendJson(res, 200, { ok: true, options })
       }
 
-      if (method === "POST" && pathname === "/admin/auth/import") {
+      if (method === "POST" && (pathname === "/admin/auth/import" || pathname === "/admin/accounts/import")) {
         const raw = await readRequestBody(req, 1024 * 1024)
         let body
         try {
@@ -694,15 +1356,59 @@ export async function createGatewayServer({
           return sendJson(res, 400, { error: { message: "Invalid JSON body", type: "invalid_request_error" } })
         }
 
-        let authText = ""
+        const label = typeof body.label === "string" ? body.label.trim() : ""
+        const targetId = typeof body.accountId === "string" ? body.accountId.trim() : ""
+        const setDefault = body.setDefault === true
+        // Preserve legacy POST /admin/auth/import behavior when updating default if only 1 legacy flow without new flag
+        const createNew = pathname === "/admin/accounts/import" || body.createNew === true || (!targetId && store.listAccounts().length > 0 && body.replaceDefault !== true)
+
+        let authObj = null
+        let respMeta = null
+
         if (typeof body.authJson === "string" && body.authJson.trim()) {
-          authText = body.authJson
+          const results = await sharedPlugin.auth.import([body.authJson], { signal: reqAbort.signal })
+          const first = results?.[0]
+          if (!first || first.type !== "success") {
+            return sendJson(res, 400, { error: { message: first?.error || "Failed to import credential", type: "invalid_request_error" } })
+          }
+          authObj = {
+            type: "oauth",
+            access: first.access,
+            refresh: first.refresh || "",
+            expires: first.expires || 0,
+            accountId: first.accountId || "",
+            metadata: first.metadata || {},
+          }
+          respMeta = {
+            accountId: first.metadata?.accountId || first.accountId || "",
+            emailMasked: maskEmail(first.metadata?.email || ""),
+            plan: first.metadata?.plan || "",
+            expires: first.expires || 0,
+          }
         } else if (body.authJson && typeof body.authJson === "object") {
-          authText = JSON.stringify(body.authJson)
+          const results = await sharedPlugin.auth.import([JSON.stringify(body.authJson)], { signal: reqAbort.signal })
+          const first = results?.[0]
+          if (!first || first.type !== "success") {
+            return sendJson(res, 400, { error: { message: first?.error || "Failed to import credential", type: "invalid_request_error" } })
+          }
+          authObj = {
+            type: "oauth",
+            access: first.access,
+            refresh: first.refresh || "",
+            expires: first.expires || 0,
+            accountId: first.accountId || "",
+            metadata: first.metadata || {},
+          }
+          respMeta = {
+            accountId: first.metadata?.accountId || first.accountId || "",
+            emailMasked: maskEmail(first.metadata?.email || ""),
+            plan: first.metadata?.plan || "",
+            expires: first.expires || 0,
+          }
         } else if (typeof body.accessToken === "string" && body.accessToken.trim()) {
           const parsed = parseCodexAuthText(JSON.stringify({ access_token: body.accessToken.trim() }), "accessToken")
           await listLiveModels(parsed, { fetchImpl, signal: reqAbort.signal })
-          store.setAuth({
+          authObj = {
             type: "api",
             key: parsed.accessToken,
             access: parsed.accessToken,
@@ -715,41 +1421,37 @@ export async function createGatewayServer({
               plan: parsed.plan,
               source: "api",
             },
-          })
-          cachedLoader = null
-          return sendJson(res, 200, {
-            ok: true,
+          }
+          respMeta = {
             accountId: parsed.accountId,
             emailMasked: maskEmail(parsed.email),
             plan: parsed.plan,
             expires: parsed.expires,
-          })
+          }
         } else {
           return sendJson(res, 400, {
             error: { message: "Provide authJson (string/object) or accessToken (string)", type: "invalid_request_error" },
           })
         }
 
-        const results = await plugin.auth.import([authText], { signal: reqAbort.signal })
-        const first = results?.[0]
-        if (!first || first.type !== "success") {
-          return sendJson(res, 400, { error: { message: first?.error || "Failed to import credential", type: "invalid_request_error" } })
-        }
-        store.setAuth({
-          type: "oauth",
-          access: first.access,
-          refresh: first.refresh || "",
-          expires: first.expires || 0,
-          accountId: first.accountId || "",
-          metadata: first.metadata || {},
+        const effectiveTargetId = targetId || (!createNew && store.getDefaultAccount()?.id) || ""
+        const saved = store.upsertAccount({
+          accountId: effectiveTargetId,
+          label,
+          auth: authObj,
+          setDefault: setDefault || !store.state.defaultAccountId,
         })
-        cachedLoader = null
+        if (!saved) {
+          return sendJson(res, 404, { error: { message: "Target account not found", type: "not_found_error" } })
+        }
+        invalidateAccountCache(saved.id)
         return sendJson(res, 200, {
           ok: true,
-          accountId: first.metadata?.accountId || first.accountId || "",
-          emailMasked: maskEmail(first.metadata?.email || ""),
-          plan: first.metadata?.plan || "",
-          expires: first.expires || 0,
+          ...respMeta,
+          account: {
+            ...summarizeAccount(saved, store.state.defaultAccountId),
+            callerKey: saved.callerKey,
+          },
         })
       }
 
@@ -765,24 +1467,64 @@ export async function createGatewayServer({
         return sendJson(res, 405, { error: { message: "Method not allowed", type: "invalid_request_error" } })
       }
 
-      const loader = await ensureLoader()
+      // Resolve target upstream account strictly by caller key or admin override.
+      let routedAccount = null
+      let keySource = "admin"
+      if (authCheck.mode === "account") {
+        routedAccount = authCheck.account
+        keySource = "account-key"
+        if (!routedAccount.enabled) {
+          return sendJson(res, 403, {
+            error: { message: "This API key's account has been disabled.", type: "permission_error" },
+          })
+        }
+      } else {
+        const explicitAcctId = String(req.headers["x-account-id"] || "").trim()
+        if (explicitAcctId) {
+          routedAccount = store.getAccountById(explicitAcctId)
+          if (!routedAccount) {
+            return sendJson(res, 404, { error: { message: "Requested account not found", type: "not_found_error" } })
+          }
+          if (!routedAccount.enabled) {
+            return sendJson(res, 403, { error: { message: "Requested account is disabled", type: "permission_error" } })
+          }
+          keySource = authCheck.mode === "session" ? "ui-session" : "admin-select"
+        } else {
+          routedAccount = store.getDefaultAccount()
+          keySource = authCheck.mode === "session" ? "ui-session" : "admin-default"
+        }
+      }
+
+      let loader = null
+      if (routedAccount) {
+        loader = await getAccountLoader(routedAccount)
+      } else if (authCheck.mode !== "account" && store.listAccounts().length === 0) {
+        loader = await getFallbackLoader()
+        if (loader) keySource = "local-fallback"
+      }
+
       if (!loader) {
         return sendJson(res, 503, {
           error: {
-            message: "Upstream Codex credentials are not configured. Import credentials via Web UI or POST /admin/auth/import.",
+            message: "Upstream Codex credentials are not configured. Import credentials via Web UI or POST /admin/accounts/import.",
             type: "service_unavailable_error",
           },
         })
       }
 
+      const startedAt = Date.now()
       const bodyBuf = method === "GET" ? Buffer.alloc(0) : await readRequestBody(req, MAX_BODY_BYTES)
+      let reqModel = ""
       if (method === "POST" && bodyBuf.length > 0) {
         try {
-          const parsedMeta = summarizeIncomingPayload(targetPath, JSON.parse(bodyBuf.toString("utf8")))
+          const parsedBody = JSON.parse(bodyBuf.toString("utf8"))
+          reqModel = String(parsedBody?.model || "")
+          const parsedMeta = summarizeIncomingPayload(targetPath, parsedBody)
           pushDebug(parsedMeta)
           console.log(`[gateway-meta] ${parsedMeta.path} model=${parsedMeta.model} tools=${parsedMeta.toolCount} names=${parsedMeta.tools.map((t) => t.name || t.type).join(",")}`)
         } catch {}
       }
+
       const forwardHeaders = new Headers()
       for (const hName of ["content-type", "accept", "x-codex-service-tier", "anthropic-version"]) {
         const val = req.headers[hName]
@@ -799,7 +1541,24 @@ export async function createGatewayServer({
         signal: reqAbort.signal,
       })
 
-      await pipeWebResponse(webRes, res)
+      const shouldRecordStats = targetPath !== "/v1/models"
+      await pipeWebResponse(webRes, res, {
+        onFinish: shouldRecordStats
+          ? ({ status, usage, error }) => {
+              store.recordRequestStats({
+                accountId: routedAccount?.id || "",
+                accountLabel: routedAccount?.label || "",
+                keySource,
+                path: targetPath,
+                model: reqModel,
+                status,
+                latencyMs: Date.now() - startedAt,
+                usage,
+                error,
+              })
+            }
+          : undefined,
+      })
     } catch (err) {
       if (err?.statusCode === 413) {
         return sendJson(res, 413, { error: { message: "Request body too large", type: "invalid_request_error" } })
@@ -821,7 +1580,7 @@ export async function createGatewayServer({
     }
   })
 
-  return { server, store, plugin }
+  return { server, store, plugin: sharedPlugin }
 }
 
 export async function startGatewayServer({
@@ -862,7 +1621,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     .then(({ host, port, store }) => {
       console.log(`[opencode-codex-aeon-auth] HTTP gateway & Web UI listening on http://${host}:${port}`)
       console.log(`[opencode-codex-aeon-auth] State file: ${store.filePath}`)
-      console.log(`[opencode-codex-aeon-auth] Gateway API key: ${maskSecret(store.getApiKey())}`)
+      console.log(`[opencode-codex-aeon-auth] Admin API key: ${maskSecret(store.getApiKey())}`)
+      console.log(`[opencode-codex-aeon-auth] Configured accounts: ${store.listAccounts().length}`)
     })
     .catch((err) => {
       console.error("[opencode-codex-aeon-auth] Failed to start:", err?.message || err)

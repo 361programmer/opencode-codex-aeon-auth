@@ -280,3 +280,240 @@ test("Gateway forwards models, chat completions SSE, responses, and auth import 
     assert.equal(respJson.pathname, "/v1/responses")
   })
 })
+
+test("GatewayStateStore migrates legacy single auth and supports multi-account routing, key isolation, and stats", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocae-multi-test-"))
+  const statePath = path.join(tmpDir, "legacy-state.json")
+  const jwtA = makeFakeJwt({
+    email: "alice@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_A", chatgpt_plan_type: "plus" },
+  })
+  const jwtB = makeFakeJwt({
+    email: "bob@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_B", chatgpt_plan_type: "pro" },
+  })
+
+  // Write legacy v1 state before boot to verify automatic migration
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      version: 1,
+      apiKey: "ocae_admin_master_key_1234567890",
+      auth: {
+        type: "oauth",
+        access: jwtA,
+        refresh: "rt_A",
+        expires: Date.now() + 3600_000,
+        accountId: "alice@example.com",
+        metadata: { accountId: "acct_A", email: "alice@example.com", plan: "plus" },
+      },
+    }),
+    "utf8",
+  )
+
+  const seenTokens = []
+  const mockPluginFactory = async () => ({
+    auth: {
+      async import(texts) {
+        const parsed = JSON.parse(texts[0])
+        const tok = parsed.access_token || parsed.tokens?.access_token
+        if (!tok) return [{ type: "failed", error: "missing token" }]
+        const isB = tok === jwtB
+        return [
+          {
+            type: "success",
+            provider: "codex-aeon",
+            access: tok,
+            refresh: isB ? "rt_B" : "rt_A",
+            expires: Date.now() + 3600_000,
+            accountId: isB ? "bob@example.com" : "alice@example.com",
+            metadata: {
+              accountId: isB ? "acct_B" : "acct_A",
+              email: isB ? "bob@example.com" : "alice@example.com",
+              plan: isB ? "pro" : "plus",
+            },
+          },
+        ]
+      },
+      async usage() {
+        return { user: "bob@example.com", plan: "Pro", windows: [] }
+      },
+      async loader(getAuth) {
+        const a = await getAuth()
+        if (!a?.access) return {}
+        return {
+          baseURL: "https://codex-cloud-backend.chatgpt.com/v1",
+          apiKey: a.access,
+          async fetch(input) {
+            const fresh = await getAuth()
+            seenTokens.push(fresh?.access)
+            const pathname = new URL(String(input)).pathname
+            if (pathname.endsWith("/responses")) {
+              return Response.json({
+                id: "resp_multi",
+                status: "completed",
+                usage: {
+                  input_tokens: 120,
+                  input_tokens_details: { cached_tokens: 30 },
+                  output_tokens: 45,
+                  output_tokens_details: { reasoning_tokens: 10 },
+                  total_tokens: 165,
+                },
+              })
+            }
+            const enc = new TextEncoder()
+            const stream = new ReadableStream({
+              start(ctrl) {
+                ctrl.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'))
+                ctrl.enqueue(
+                  enc.encode('data: {"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100}}\n\n'),
+                )
+                ctrl.enqueue(enc.encode("data: [DONE]\n\n"))
+                ctrl.close()
+              },
+            })
+            return new Response(stream, {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+            })
+          },
+        }
+      },
+    },
+  })
+
+  const { server } = await createGatewayServer({
+    statePath,
+    apiKey: "ocae_admin_master_key_1234567890",
+    pluginFactory: mockPluginFactory,
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const { port } = server.address()
+  const baseUrl = `http://127.0.0.1:${port}`
+  const adminKey = "ocae_admin_master_key_1234567890"
+
+  try {
+    // 1. Migrated legacy account appears in /admin/accounts
+    const list1 = await fetch(`${baseUrl}/admin/accounts`, {
+      headers: { Authorization: `Bearer ${adminKey}` },
+    }).then((r) => r.json())
+    assert.equal(list1.accounts.length, 1)
+    const acctA = list1.accounts[0]
+    assert.equal(acctA.upstream.emailMasked, "al***@example.com")
+    assert.equal(acctA.isDefault, true)
+
+    const revealA = await fetch(`${baseUrl}/admin/accounts/reveal-key`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ accountId: acctA.id }),
+    }).then((r) => r.json())
+    const keyA = revealA.callerKey
+    assert.ok(keyA.startsWith("ocae_key_"))
+
+    // 2. Import second account (Bob) -> gets its own dedicated keyB
+    const impB = await fetch(`${baseUrl}/admin/accounts/import`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "Bob Pro", authJson: { access_token: jwtB } }),
+    }).then((r) => r.json())
+    assert.equal(impB.ok, true)
+    const acctB = impB.account
+    const keyB = acctB.callerKey
+    assert.ok(keyB.startsWith("ocae_key_") && keyB !== keyA)
+
+    // 3. Per-account caller key is blocked from /admin/*
+    const forbiddenAdmin = await fetch(`${baseUrl}/admin/accounts`, {
+      headers: { Authorization: `Bearer ${keyA}` },
+    })
+    assert.equal(forbiddenAdmin.status, 403)
+
+    // 4. Calling with keyA routes strictly to Alice's token; calling with keyB routes strictly to Bob's token
+    const rA = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${keyA}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-astra", input: "hello A" }),
+    })
+    assert.equal(rA.status, 200)
+    await rA.json()
+    assert.equal(seenTokens[0], jwtA)
+
+    const rB = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${keyB}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: true, messages: [{ role: "user", content: "hello B" }] }),
+    })
+    assert.equal(rB.status, 200)
+    await rB.text()
+    assert.equal(seenTokens[1], jwtB)
+
+    // 5. Verify aggregated & per-account stats
+    const statsRes = await fetch(`${baseUrl}/admin/stats`, {
+      headers: { Authorization: `Bearer ${adminKey}` },
+    }).then((r) => r.json())
+    assert.equal(statsRes.stats.totalRequests, 2)
+    assert.equal(statsRes.stats.successRequests, 2)
+    assert.equal(statsRes.stats.inputTokens, 200)
+    assert.equal(statsRes.stats.cachedInputTokens, 30)
+    assert.equal(statsRes.stats.outputTokens, 65)
+    assert.equal(statsRes.stats.reasoningOutputTokens, 10)
+    assert.equal(statsRes.stats.totalTokens, 265)
+    assert.equal(statsRes.stats.byModel["gpt-6.2-astra"].requests, 1)
+    assert.equal(statsRes.stats.byModel["gpt-6.2-sol"].requests, 1)
+    assert.equal(statsRes.stats.recent.length, 2)
+
+    const statA = statsRes.accounts.find((a) => a.id === acctA.id).stats
+    const statB = statsRes.accounts.find((a) => a.id === acctB.id).stats
+    assert.equal(statA.totalTokens, 165)
+    assert.equal(statB.totalTokens, 100)
+
+    // 6. Rotating keyA invalidates old keyA and allows new key
+    const rot = await fetch(`${baseUrl}/admin/accounts/rotate-key`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ accountId: acctA.id }),
+    }).then((r) => r.json())
+    assert.ok(rot.callerKey && rot.callerKey !== keyA)
+    const oldDenied = await fetch(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${keyA}` },
+    })
+    assert.equal(oldDenied.status, 401)
+    const newAllowed = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${rot.callerKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-astra", input: "hi" }),
+    })
+    assert.equal(newAllowed.status, 200)
+
+    // 7. Disabling account B blocks keyB with 403
+    await fetch(`${baseUrl}/admin/accounts/update`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ accountId: acctB.id, enabled: false }),
+    })
+    const disabledB = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${keyB}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    })
+    assert.equal(disabledB.status, 403)
+
+    // 8. Reset stats clears counters
+    await fetch(`${baseUrl}/admin/stats/reset`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}` },
+    })
+    const afterReset = await fetch(`${baseUrl}/admin/stats`, {
+      headers: { Authorization: `Bearer ${adminKey}` },
+    }).then((r) => r.json())
+    assert.equal(afterReset.stats.totalRequests, 0)
+    assert.equal(afterReset.stats.totalTokens, 0)
+  } finally {
+    await new Promise((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections?.()
+    })
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

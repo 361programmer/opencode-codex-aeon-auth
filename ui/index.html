@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Codex Aeon 网关控制台</title>
+    <title>Codex Aeon 多账号网关控制台</title>
     <link rel="stylesheet" href="/ui/app.css" />
   </head>
   <body>
@@ -13,7 +13,7 @@
           <div class="brand-badge">AEON</div>
           <div>
             <h1>Codex Aeon 网关控制台</h1>
-            <p class="sub">opencode-codex-aeon-auth · 独立 HTTP 网关</p>
+            <p class="sub">opencode-codex-aeon-auth · 多 Access Token 独立密钥网关 & 用量统计</p>
           </div>
         </div>
         <div class="topbar-actions">
@@ -28,11 +28,11 @@
       <section id="view-login" class="card login-card">
         <h2>管理员登录</h2>
         <p class="muted">
-          请输入网关 API Key（可在服务器 <code>/var/lib/opencode-codex-aeon-auth/state.json</code> 查看）。认证通过后将建立受 <code>HttpOnly</code> Cookie 与 CSRF Token 保护的临时会话。
+          请输入网关管理员 API Key（可在服务器 <code>/var/lib/opencode-codex-aeon-auth/state.json</code> 的 <code>apiKey</code> 查看）。认证通过后将建立受 <code>HttpOnly</code> Cookie 与 CSRF Token 保护的临时会话。
         </p>
         <form id="login-form" class="stack">
           <label class="field">
-            <span>网关 API Key</span>
+            <span>管理员 API Key</span>
             <input
               id="login-key"
               type="password"
@@ -50,58 +50,152 @@
 
       <!-- 控制台主视图 -->
       <main id="view-main" class="grid hidden">
-        <!-- 上游账号与凭据导入 -->
-        <section class="card">
+        <!-- 统计总览 -->
+        <section class="card card-wide">
           <div class="card-head">
-            <h2>1. 上游 Codex 凭据</h2>
-            <button id="btn-refresh-status" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
-          </div>
-
-          <div id="account-summary" class="info-box">
-            <div class="kv"><span>登录状态</span><strong id="acct-signed-in">未配置</strong></div>
-            <div class="kv"><span>账号邮箱</span><strong id="acct-email">-</strong></div>
-            <div class="kv"><span>Account ID</span><strong id="acct-id">-</strong></div>
-            <div class="kv"><span>订阅计划</span><strong id="acct-plan">-</strong></div>
-            <div class="kv"><span>过期时间</span><strong id="acct-expires">-</strong></div>
-          </div>
-
-          <div class="tabs" role="tablist">
-            <button id="tab-file" class="tab active" type="button" data-tab="file">上传 auth.json</button>
-            <button id="tab-json" class="tab" type="button" data-tab="json">粘贴 auth.json</button>
-            <button id="tab-token" class="tab" type="button" data-tab="token">粘贴 Access Token</button>
-          </div>
-
-          <form id="import-form" class="stack">
-            <div id="panel-file" class="tab-panel">
-              <label id="dropzone" class="dropzone" for="auth-file-input">
-                <input id="auth-file-input" type="file" accept=".json,application/json" />
-                <span id="dropzone-label">点击选择本地 <code>auth.json</code> 或拖拽文件到此区域</span>
-              </label>
-            </div>
-
-            <div id="panel-json" class="tab-panel hidden">
-              <label class="field">
-                <span>auth.json 原文（支持包含 tokens.access_token / refresh_token）</span>
-                <textarea id="import-json-text" rows="5" placeholder='{"tokens":{"access_token":"eyJ...","refresh_token":"rt_..."}}'></textarea>
-              </label>
-            </div>
-
-            <div id="panel-token" class="tab-panel hidden">
-              <label class="field">
-                <span>ChatGPT Access Token (JWT)</span>
-                <textarea id="import-token-text" rows="4" placeholder="eyJhbGciOiJSUzI1NiIs..."></textarea>
-              </label>
-            </div>
-
+            <h2>1. 请求与 Token 用量统计</h2>
             <div class="row">
-              <button id="btn-import" class="btn btn-primary" type="submit">验证并导入凭据</button>
-              <button id="btn-usage" class="btn btn-secondary" type="button">读取账户额度</button>
+              <button id="btn-refresh-stats" class="btn btn-ghost btn-sm" type="button">刷新统计</button>
+              <button id="btn-reset-stats" class="btn btn-danger-ghost btn-sm" type="button">清空统计</button>
             </div>
-          </form>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-box">
+              <span>总请求数</span>
+              <strong id="kpi-requests">0</strong>
+              <small id="kpi-success-rate">成功 0 / 失败 0</small>
+            </div>
+            <div class="kpi-box">
+              <span>累计 Total Tokens</span>
+              <strong id="kpi-total-tokens">0</strong>
+              <small id="kpi-token-split">输入 0 / 输出 0</small>
+            </div>
+            <div class="kpi-box">
+              <span>缓存命中 & 思考 Tokens</span>
+              <strong id="kpi-cached-tokens">0</strong>
+              <small id="kpi-reasoning-tokens">思考 0</small>
+            </div>
+            <div class="kpi-box">
+              <span>平均耗时 & 账号数</span>
+              <strong id="kpi-latency">0 ms</strong>
+              <small id="kpi-accounts">0 个已启用账号</small>
+            </div>
+          </div>
+
+          <div class="stats-split">
+            <div class="subpanel">
+              <h3>按模型用量</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>模型</th>
+                      <th>请求 (成/败)</th>
+                      <th>输入 / 缓存</th>
+                      <th>输出 / 思考</th>
+                      <th>Total</th>
+                    </tr>
+                  </thead>
+                  <tbody id="stats-models-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="subpanel">
+              <h3>最近调用记录</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>账号</th>
+                      <th>模型 / 路径</th>
+                      <th>状态 / 耗时</th>
+                      <th>Tokens</th>
+                    </tr>
+                  </thead>
+                  <tbody id="stats-recent-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 多账号 & 专属 Key 管理 -->
+        <section class="card card-wide">
+          <div class="card-head">
+            <h2>2. 多 Access Token 账号与专属调用 Key</h2>
+            <button id="btn-refresh-accounts" class="btn btn-ghost btn-sm" type="button">刷新列表</button>
+          </div>
+
+          <div id="revealed-key-banner" class="key-banner hidden">
+            <div>
+              <strong id="revealed-key-title">账号专属 Key</strong>
+              <code id="revealed-key-value">-</code>
+            </div>
+            <button id="btn-hide-key-banner" class="btn btn-ghost btn-sm" type="button">隐藏</button>
+          </div>
+
+          <div class="accounts-layout">
+            <form id="import-form" class="subpanel stack">
+              <h3>添加新 Access Token 账号</h3>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>账号备注名称（可选）</span>
+                  <input id="import-label" type="text" maxlength="64" placeholder="例如：主号-Plus / 团队号-1" />
+                </label>
+                <label class="toggle toggle-compact">
+                  <input id="import-set-default" type="checkbox" />
+                  <span>
+                    <strong>设为默认账号</strong>
+                    <small>管理员 Key 未指定账号时默认路由到它</small>
+                  </span>
+                </label>
+              </div>
+
+              <div class="tabs" role="tablist">
+                <button id="tab-file" class="tab active" type="button" data-tab="file">上传 auth.json</button>
+                <button id="tab-json" class="tab" type="button" data-tab="json">粘贴 auth.json</button>
+                <button id="tab-token" class="tab" type="button" data-tab="token">粘贴 Access Token</button>
+              </div>
+
+              <div id="panel-file" class="tab-panel">
+                <label id="dropzone" class="dropzone" for="auth-file-input">
+                  <input id="auth-file-input" type="file" accept=".json,application/json" />
+                  <span id="dropzone-label">点击选择本地 <code>auth.json</code> 或拖拽文件到此区域</span>
+                </label>
+              </div>
+
+              <div id="panel-json" class="tab-panel hidden">
+                <label class="field">
+                  <span>auth.json 原文（支持包含 tokens.access_token / refresh_token）</span>
+                  <textarea id="import-json-text" rows="4" placeholder='{"tokens":{"access_token":"eyJ...","refresh_token":"rt_..."}}'></textarea>
+                </label>
+              </div>
+
+              <div id="panel-token" class="tab-panel hidden">
+                <label class="field">
+                  <span>ChatGPT Access Token (JWT)</span>
+                  <textarea id="import-token-text" rows="3" placeholder="eyJhbGciOiJSUzI1NiIs..."></textarea>
+                </label>
+              </div>
+
+              <div class="row">
+                <button id="btn-import" class="btn btn-primary" type="submit">验证并添加账号</button>
+              </div>
+            </form>
+
+            <div class="subpanel">
+              <h3>已绑定账号与独立 Key 列表</h3>
+              <p class="muted">每个账号自动分配唯一专属调用 Key（<code>ocae_key_...</code>），客户端使用对应 Key 请求即严格路由到该 Access Token，彼此隔离。</p>
+              <div id="accounts-list" class="accounts-list"></div>
+            </div>
+          </div>
 
           <div id="usage-box" class="usage-box hidden">
             <div class="usage-head">
-              <strong>账户额度与限流窗口（仅展示）</strong>
+              <strong id="usage-title">账户额度与限流窗口（仅展示）</strong>
               <span id="usage-balance" class="muted"></span>
             </div>
             <div id="usage-windows" class="stack-sm"></div>
@@ -111,7 +205,7 @@
         <!-- 运行选项与接入地址 -->
         <section class="card">
           <div class="card-head">
-            <h2>2. 网关运行选项与接入信息</h2>
+            <h2>3. 网关运行选项与接入信息</h2>
           </div>
 
           <form id="options-form" class="stack">
@@ -154,23 +248,29 @@
             <div class="kv"><span>OpenAI Chat</span><code>POST /v1/chat/completions</code></div>
             <div class="kv"><span>Anthropic Messages</span><code>POST /v1/messages</code></div>
             <div class="kv"><span>Images API</span><code>POST /v1/images/generations</code></div>
-            <div class="kv"><span>鉴权头</span><code>Authorization: Bearer &lt;GATEWAY_API_KEY&gt;</code></div>
+            <div class="kv"><span>按账号鉴权</span><code>Authorization: Bearer &lt;账号专属 callerKey&gt;</code></div>
           </div>
         </section>
 
         <!-- 模型与对话测试台 -->
-        <section class="card card-wide">
+        <section class="card">
           <div class="card-head">
-            <h2>3. 模型目录与实时协议测试</h2>
+            <h2>4. 模型目录与实时协议测试</h2>
             <button id="btn-load-models" class="btn btn-ghost btn-sm" type="button">拉取模型列表</button>
           </div>
 
           <form id="test-form" class="stack">
-            <div class="form-row">
+            <div class="form-row-2">
+              <label class="field">
+                <span>测试账号</span>
+                <select id="test-account"></select>
+              </label>
               <label class="field">
                 <span>模型</span>
                 <select id="test-model"></select>
               </label>
+            </div>
+            <div class="form-row-2">
               <label class="field">
                 <span>接口协议</span>
                 <select id="test-protocol">
