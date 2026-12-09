@@ -919,3 +919,174 @@ test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of 
   assert.equal(aJson.error.type, "overloaded_error")
   assert.match(aJson.error.message, /at capacity/i)
 })
+
+test("normalizeDynamicTools flattens namespace groups and converts freeform custom tools", () => {
+  const parsed = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    input: "hi",
+    tools: [
+      {
+        type: "function",
+        name: "exec_command",
+        description: "run",
+        parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
+      },
+      {
+        name: "collaboration",
+        description: "Tools for spawning and managing sub-agents.",
+        tools: [
+          { type: "function", name: "spawn_agent", parameters: { type: "object", properties: {} } },
+          { type: "function", name: "wait_agent", parameters: { type: "object", properties: {} } },
+        ],
+      },
+      {
+        type: "custom",
+        name: "exec",
+        description: "Run JavaScript code to orchestrate tool calls",
+        format: { type: "grammar", syntax: "lark", definition: "start: /.+/" },
+      },
+    ],
+  })
+
+  const names = parsed.dynamicTools.map((t) => t.function.name)
+  assert.deepEqual(names, ["exec_command", "spawn_agent", "wait_agent", "exec"])
+  assert.equal(names.includes("collaboration"), false)
+
+  const exec = parsed.dynamicTools.find((t) => t.function.name === "exec")
+  assert.equal(exec.function.inputSchema.properties.input.type, "string")
+  assert.deepEqual(exec.function.inputSchema.required, ["input"])
+  assert.match(exec.function.description, /raw tool input/)
+  assert.equal(parsed.customToolNames.has("exec"), true)
+
+  // Nested freeform tools inside a group are preserved as custom tools too.
+  const nested = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    input: "hi",
+    tools: [
+      {
+        type: "namespace",
+        name: "functions",
+        tools: [{ type: "custom", name: "exec", description: "js" }],
+      },
+    ],
+  })
+  assert.deepEqual(nested.dynamicTools.map((t) => t.function.name), ["exec"])
+  assert.equal(nested.customToolNames.has("exec"), true)
+})
+
+function makeMockCustomToolFetch() {
+  const calls = []
+  let attachCount = 0
+  const enc = new TextEncoder()
+
+  const fetchImpl = async (_url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {}
+    calls.push({ method: body.method, request: body.request })
+
+    if (body.method === RPC_METHODS.PREWARM) {
+      return Response.json({ thread: { id: "thread-custom-1", model: body.request.model } })
+    }
+    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+      return Response.json({ turn: { id: "turn-custom-1", status: "TURN_STATUS_IN_PROGRESS" } })
+    }
+    if (body.method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
+      return Response.json({})
+    }
+    if (body.method === RPC_METHODS.ATTACH) {
+      attachCount++
+      if (attachCount === 1) {
+        const stream = new ReadableStream({
+          start(ctrl) {
+            const frames = [
+              { result: { notification: { turnStarted: { params: { threadId: "thread-custom-1", turn: { id: "turn-custom-1" } } } } } },
+              {
+                result: {
+                  serverRequest: {
+                    itemToolCall: {
+                      id: { string: "custom:req:1" },
+                      params: {
+                        threadId: "thread-custom-1",
+                        turnId: "turn-custom-1",
+                        callId: "custom-call-1",
+                        tool: "exec",
+                        arguments: { input: "console.log(1)" },
+                      },
+                    },
+                  },
+                },
+              },
+            ]
+            for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
+            init.signal?.addEventListener("abort", () => {
+              try { ctrl.error(new DOMException("Aborted", "AbortError")) } catch {}
+            })
+          },
+        })
+        return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+      }
+
+      const frames = [
+        { result: { notification: { itemAgentMessageDelta: { params: { threadId: "thread-custom-1", turnId: "turn-custom-1", itemId: "msg-2", delta: "OK" } } } } },
+        { result: { notification: { turnCompleted: { params: { threadId: "thread-custom-1", turn: { id: "turn-custom-1", status: "TURN_STATUS_COMPLETED" } } } } } },
+      ]
+      const stream = new ReadableStream({
+        start(ctrl) {
+          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
+          ctrl.close()
+        },
+      })
+      return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
+    }
+    return Response.json({})
+  }
+  return { fetchImpl, calls }
+}
+
+test("freeform custom tools stream custom_tool_call events and resume from custom_tool_call_output", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-1" }
+  const { fetchImpl, calls } = makeMockCustomToolFetch()
+  const mgr = new AeonChildSessionManager()
+  const tools = [
+    {
+      type: "custom",
+      name: "exec",
+      description: "Run JavaScript code to orchestrate tool calls",
+      format: { type: "grammar", syntax: "lark", definition: "start: /.+/" },
+    },
+  ]
+
+  const req1 = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    instructions: "Codex instructions",
+    tools,
+    input: "run it",
+    stream: true,
+  })
+  const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  const sse1 = await res1.text()
+  assert.match(sse1, /"type":"custom_tool_call"/)
+  assert.match(sse1, /event: response\.custom_tool_call_input\.done/)
+  assert.match(sse1, /"input":"console\.log\(1\)"/)
+  assert.equal(sse1.includes('"type":"function_call"'), false)
+  const prewarm = calls.find((c) => c.method === RPC_METHODS.PREWARM)
+  assert.equal(prewarm.request.dynamicTools.values[0].function.name, "exec")
+  assert.equal(prewarm.request.dynamicTools.values[0].function.inputSchema.properties.input.type, "string")
+
+  const req2 = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    instructions: "Codex instructions",
+    tools,
+    input: [{ type: "custom_tool_call_output", call_id: "custom-call-1", output: "1" }],
+    stream: false,
+  })
+  assert.equal(req2.toolResults.length, 1)
+  assert.equal(req2.toolResults[0].callId, "custom-call-1")
+
+  const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+  const json2 = await res2.json()
+  assert.equal(json2.output_text, "OK")
+  const responds = calls.filter((c) => c.method === RPC_METHODS.RESPOND_SERVER_REQUEST)
+  assert.equal(responds.length, 1)
+  assert.equal(responds[0].request.requestId, "custom:req:1")
+  assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
+})
