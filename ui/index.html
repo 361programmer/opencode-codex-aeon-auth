@@ -120,6 +120,31 @@
               </div>
             </div>
           </div>
+
+          <div class="subpanel error-log-panel">
+            <div class="card-head">
+              <h3>最近请求错误日志（最多保留 100 条） <span id="error-logs-count" class="pill pill-muted">0</span></h3>
+              <div class="row">
+                <button id="btn-refresh-errors" class="btn btn-ghost btn-sm" type="button">刷新错误日志</button>
+                <button id="btn-reset-errors" class="btn btn-danger-ghost btn-sm" type="button">清空错误日志</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>账号</th>
+                    <th>模型 / 路径</th>
+                    <th>状态 / 错误码</th>
+                    <th>耗时</th>
+                    <th>错误详情</th>
+                  </tr>
+                </thead>
+                <tbody id="error-logs-body"></tbody>
+              </table>
+            </div>
+          </div>
         </section>
 
         <!-- 多账号 & 专属 Key 管理 -->

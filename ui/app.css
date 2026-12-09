@@ -296,6 +296,18 @@ code {
   background: #101726;
 }
 
+.error-log-panel {
+  margin-top: 16px;
+}
+
+.err-msg-cell {
+  white-space: normal !important;
+  min-width: 260px;
+  max-width: 520px;
+  word-break: break-word;
+  color: #fecaca;
+}
+
 .accounts-list {
   display: flex;
   flex-direction: column;

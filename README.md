@@ -23,6 +23,7 @@ sk-ac365b6b5fcd74fb4924713e87256f77aae189876d70e0224176f704ddade9b01
    - 内置可视化后台页面（默认 `http://127.0.0.1:14327/`），基于 `HttpOnly` Cookie 会话与 CSRF Token 防护。
    - 支持网页端**拖拽/选择上传 `auth.json`、粘贴 JSON 原文或 Access Token** 添加多账号并一键复制专属调用 Key、查看账户额度卡片、切换运行选项（`fast_mode`、`ultra_effort`、`reasoning_summary`、`warm_thread_pool`）及在线选择指定账号进行协议测试。
    - **用量与请求统计**：实时统计总请求数、成功率、平均耗时、Input / Cached / Output / Reasoning Tokens、按模型用量分布、按账号用量以及最近 100 条调用流水（支持网页端实时查看与清空）。
+   - **请求错误日志**：自动记录并脱敏最近 100 条失败请求（HTTP 状态码、错误码、账号、模型与详情），支持网页端查看与清空排查问题。
 3. **修复 Codex CLI / Desktop 读取文件等本地工具报“未选择执行环境”的 Bug**
    - 兼容解析 `POST /v1/responses` 请求体 `input` 中的 `type: "additional_tools"`（展开 `namespace` 与 `type: "custom"` 工具，如 `exec`），并支持无 `name` 的 `local_shell` / `shell` / `apply_patch` 工具与 `local_shell_call` 历史记录。
    - 为命名空间下命中云端内置名的工具注入强制路由提示，并在流式与非流式 `custom_tool_call` 响应中完整保留 `namespace` 字段，避免工具调用落入云端无环境沙盒导致报 `"No execution environment is selected"` / “未选择执行环境”。

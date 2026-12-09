@@ -320,6 +320,52 @@ function renderStats(payload) {
       recentBody.appendChild(tr)
     }
   }
+
+  renderErrorLogs(s.errorLogs || [])
+}
+
+function renderErrorLogs(logs) {
+  const body = $("error-logs-body")
+  body.replaceChildren()
+  const items = Array.isArray(logs) ? logs.slice(0, 100) : []
+  const countEl = $("error-logs-count")
+  countEl.textContent = String(items.length)
+  countEl.className = `pill ${items.length > 0 ? "pill-err" : "pill-muted"}`
+
+  if (items.length === 0) {
+    const tr = document.createElement("tr")
+    const td = document.createElement("td")
+    td.colSpan = 6
+    td.className = "muted"
+    td.textContent = "暂无请求错误日志"
+    tr.appendChild(td)
+    body.appendChild(tr)
+    return
+  }
+
+  for (const log of items) {
+    const tr = document.createElement("tr")
+    const timeStr = log.at ? new Date(log.at).toLocaleString() : "-"
+    const codeStr = [log.status, log.errorCode || log.errorType].filter(Boolean).join(" · ")
+    const msgCell = createCell(log.message || "-")
+    msgCell.className = "err-msg-cell"
+    tr.append(
+      createCell(timeStr),
+      createCell(log.accountLabel || "-"),
+      createCell(`${log.model || "-"} · ${log.path || ""}`),
+      createCell(codeStr),
+      createCell(`${log.latencyMs || 0}ms`),
+      msgCell,
+    )
+    body.appendChild(tr)
+  }
+}
+
+async function loadErrorLogs() {
+  const res = await apiFetch("/admin/errors")
+  if (!res.ok) return
+  const data = await res.json()
+  renderErrorLogs(data.errorLogs || [])
 }
 
 async function loadAccounts() {
@@ -674,6 +720,24 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       await Promise.all([loadAccounts(), loadStats()])
       showToast("统计数据已清空", "ok")
+    })
+  })
+
+  $("btn-refresh-errors").addEventListener("click", async () => {
+    await loadErrorLogs()
+    showToast("错误日志已刷新", "ok")
+  })
+
+  const resetErrorsBtn = $("btn-reset-errors")
+  resetErrorsBtn.addEventListener("click", () => {
+    armTwoStepButton(resetErrorsBtn, "reset-errors", "清空错误日志", "确认清空?", async () => {
+      const res = await apiFetch("/admin/errors/reset", { method: "POST" })
+      if (!res.ok) {
+        showToast("清空错误日志失败", "err")
+        return
+      }
+      await loadErrorLogs()
+      showToast("错误日志已清空", "ok")
     })
   })
 

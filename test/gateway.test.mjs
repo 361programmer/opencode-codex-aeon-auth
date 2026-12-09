@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { createGatewayServer, GatewayStateStore, maskEmail, maskSecret } from "../gateway.mjs"
+import { createGatewayServer, GatewayStateStore, maskEmail, maskSecret, sanitizeErrorMessage } from "../gateway.mjs"
 
 function makeFakeJwt(payload) {
   const h = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
@@ -513,10 +513,14 @@ test("GatewayStateStore migrates legacy single auth and supports multi-account r
     const capStore = new GatewayStateStore(path.join(tmpDir, "cap-state.json"))
     for (let i = 1; i <= 120; i++) {
       capStore.recordRequestStats({ path: "/v1/responses", model: `m-${i}`, status: 200 })
+      capStore.recordErrorLog({ path: "/v1/responses", model: `m-${i}`, status: 502, message: `err-${i}` })
     }
     assert.equal(capStore.state.stats.recent.length, 100)
     assert.equal(capStore.state.stats.recent[0].model, "m-21")
     assert.equal(capStore.state.stats.recent[99].model, "m-120")
+    assert.equal(capStore.state.stats.errorLogs.length, 100)
+    assert.equal(capStore.state.stats.errorLogs[0].message, "err-21")
+    assert.equal(capStore.state.stats.errorLogs[99].message, "err-120")
   } finally {
     await new Promise((resolve) => {
       server.close(() => resolve())
@@ -524,4 +528,129 @@ test("GatewayStateStore migrates legacy single auth and supports multi-account r
     })
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test("Gateway records sanitized error logs (JSON + SSE + disabled account) up to 100 entries and supports reset", async () => {
+  const redMsg = sanitizeErrorMessage("Upstream failed with Bearer eyJhbGciOiJSUzI1NiJ9.payload12345.sig99 and key ocae_key_1234567890abcdef")
+  assert.equal(redMsg.includes("payload12345"), false)
+  assert.equal(redMsg.includes("1234567890abcdef"), false)
+  assert.match(redMsg, /Bearer \[REDACTED\]/)
+  assert.match(redMsg, /\[REDACTED_KEY\]/)
+
+  const jwt = makeFakeJwt({
+    email: "err@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct_err", chatgpt_plan_type: "plus" },
+  })
+  const mockPluginFactory = async () => ({
+    auth: {
+      async import() {
+        return [
+          {
+            type: "success",
+            provider: "codex-aeon",
+            access: jwt,
+            refresh: "rt_err",
+            expires: Date.now() + 3600_000,
+            accountId: "err@example.com",
+            metadata: { accountId: "acct_err", email: "err@example.com", plan: "plus" },
+          },
+        ]
+      },
+      async usage() {
+        return { user: "err@example.com", windows: [] }
+      },
+      async loader() {
+        return {
+          baseURL: "https://codex-cloud-backend.chatgpt.com/v1",
+          apiKey: jwt,
+          async fetch(input) {
+            const pathname = new URL(String(input)).pathname
+            if (pathname.endsWith("/responses")) {
+              return Response.json(
+                {
+                  error: {
+                    message: "Server overloaded with Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig01",
+                    type: "overloaded_error",
+                    code: "server_overloaded",
+                  },
+                },
+                { status: 503 },
+              )
+            }
+            const enc = new TextEncoder()
+            const stream = new ReadableStream({
+              start(ctrl) {
+                ctrl.enqueue(enc.encode('data: {"type":"error","message":"SSE stream aborted","code":"stream_failed"}\n\n'))
+                ctrl.close()
+              },
+            })
+            return new Response(stream, {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+            })
+          },
+        }
+      },
+    },
+  })
+
+  await withServer({ pluginFactory: mockPluginFactory }, async ({ baseUrl, apiKey }) => {
+    const imp = await fetch(`${baseUrl}/admin/accounts/import`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "ErrAcct", authJson: { access_token: jwt } }),
+    }).then((r) => r.json())
+    const callerKey = imp.account.callerKey
+
+    // 1. JSON 503 error
+    const r503 = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${callerKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-astra", input: "hi" }),
+    })
+    assert.equal(r503.status, 503)
+    await r503.json()
+
+    // 2. SSE stream error event
+    const rSse = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${callerKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(rSse.status, 200)
+    await rSse.text()
+
+    // 3. Account callerKey cannot read /admin/errors
+    const denied = await fetch(`${baseUrl}/admin/errors`, {
+      headers: { Authorization: `Bearer ${callerKey}` },
+    })
+    assert.equal(denied.status, 403)
+
+    // 4. Admin reads /admin/errors (newest first) and sees sanitized details
+    const errRes = await fetch(`${baseUrl}/admin/errors`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    }).then((r) => r.json())
+    assert.equal(errRes.ok, true)
+    assert.equal(errRes.max, 100)
+    assert.equal(errRes.count, 2)
+    assert.equal(errRes.errorLogs[0].errorCode, "stream_failed")
+    assert.equal(errRes.errorLogs[0].message, "SSE stream aborted")
+    assert.equal(errRes.errorLogs[1].status, 503)
+    assert.equal(errRes.errorLogs[1].errorCode, "server_overloaded")
+    assert.equal(errRes.errorLogs[1].message.includes("secretpayload"), false)
+    assert.match(errRes.errorLogs[1].message, /Bearer \[REDACTED\]/)
+
+    // 5. Reset errors clears errorLogs cleanly
+    const resetRes = await fetch(`${baseUrl}/admin/errors/reset`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}` },
+    }).then((r) => r.json())
+    assert.equal(resetRes.ok, true)
+
+    const afterReset = await fetch(`${baseUrl}/admin/errors`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    }).then((r) => r.json())
+    assert.equal(afterReset.count, 0)
+  })
 })

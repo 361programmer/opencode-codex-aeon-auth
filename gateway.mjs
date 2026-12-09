@@ -21,6 +21,7 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000
 const LOGIN_RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const API_RATE_LIMIT = { windowMs: 60_000, max: 300 }
 const MAX_RECENT_STATS = 100
+const MAX_ERROR_LOGS = 100
 
 const CSP_POLICY = [
   "default-src 'none'",
@@ -76,6 +77,15 @@ export function maskEmail(email) {
   return `${visible}***@${domain}`
 }
 
+export function sanitizeErrorMessage(raw) {
+  let s = String(raw || "").trim()
+  if (!s) return ""
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._-]{12,}/gi, "Bearer [REDACTED]")
+  s = s.replace(/\b(ocae_(?:key_)?[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED_KEY]")
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{4,})?/g, "[REDACTED_JWT]")
+  return s.slice(0, 600)
+}
+
 function constantTimeMatch(provided, expected) {
   if (!provided || !expected || typeof provided !== "string" || typeof expected !== "string") {
     return false
@@ -124,6 +134,7 @@ function emptyGlobalStats() {
     totalLatencyMs: 0,
     byModel: {},
     recent: [],
+    errorLogs: [],
   }
 }
 
@@ -430,6 +441,7 @@ export class GatewayStateStore {
           totalLatencyMs: Number(rawStats.totalLatencyMs || 0) || 0,
           byModel: rawStats.byModel && typeof rawStats.byModel === "object" ? rawStats.byModel : {},
           recent: Array.isArray(rawStats.recent) ? rawStats.recent.slice(-MAX_RECENT_STATS) : [],
+          errorLogs: Array.isArray(rawStats.errorLogs) ? rawStats.errorLogs.slice(-MAX_ERROR_LOGS) : [],
         }
 
         const merged = {
@@ -636,20 +648,62 @@ export class GatewayStateStore {
     return { ...this.state.options }
   }
 
+  recordErrorLog({
+    accountId = "",
+    accountLabel = "",
+    keySource = "admin",
+    method = "POST",
+    path: reqPath = "",
+    model = "",
+    status = 500,
+    latencyMs = 0,
+    errorType = "",
+    errorCode = "",
+    message = "",
+  }) {
+    const gs = this.state.stats
+    if (!Array.isArray(gs.errorLogs)) gs.errorLogs = []
+    const entry = {
+      id: crypto.randomUUID(),
+      at: new Date().toISOString(),
+      accountId: accountId || "",
+      accountLabel: accountLabel || (keySource === "local-fallback" ? "local(~/.codex)" : "default"),
+      keySource,
+      method: String(method || "POST").toUpperCase(),
+      path: String(reqPath || ""),
+      model: String(model || "unknown").trim() || "unknown",
+      status: Number(status || 500) || 500,
+      latencyMs: Math.round(Math.max(0, Number(latencyMs || 0) || 0)),
+      errorType: String(errorType || ""),
+      errorCode: String(errorCode || ""),
+      message: sanitizeErrorMessage(message || `HTTP ${status}`),
+    }
+    gs.errorLogs.push(entry)
+    if (gs.errorLogs.length > MAX_ERROR_LOGS) {
+      gs.errorLogs = gs.errorLogs.slice(-MAX_ERROR_LOGS)
+    }
+    this._save()
+    return entry
+  }
+
   recordRequestStats({
     accountId = "",
     accountLabel = "",
     keySource = "admin",
+    method = "POST",
     path: reqPath = "",
     model = "",
     status = 200,
     latencyMs = 0,
     usage = null,
     error = "",
+    errorType = "",
+    errorCode = "",
   }) {
     const ok = status >= 200 && status < 400 && !error
     const u = normalizeUsageNumbers(usage)
     const gs = this.state.stats
+    if (!Array.isArray(gs.errorLogs)) gs.errorLogs = []
     gs.totalRequests += 1
     if (ok) gs.successRequests += 1
     else gs.errorRequests += 1
@@ -683,6 +737,7 @@ export class GatewayStateStore {
     ms.reasoningOutputTokens += u.reasoningOutputTokens
     ms.totalTokens += u.totalTokens
 
+    const cleanErr = sanitizeErrorMessage(error)
     const nowIso = new Date().toISOString()
     gs.recent.push({
       at: nowIso,
@@ -698,10 +753,31 @@ export class GatewayStateStore {
       outputTokens: u.outputTokens,
       reasoningOutputTokens: u.reasoningOutputTokens,
       totalTokens: u.totalTokens,
-      ...(error ? { error: String(error).slice(0, 160) } : {}),
+      ...(cleanErr ? { error: cleanErr.slice(0, 160) } : {}),
     })
     if (gs.recent.length > MAX_RECENT_STATS) {
       gs.recent = gs.recent.slice(-MAX_RECENT_STATS)
+    }
+
+    if (!ok) {
+      gs.errorLogs.push({
+        id: crypto.randomUUID(),
+        at: nowIso,
+        accountId: accountId || "",
+        accountLabel: accountLabel || (keySource === "local-fallback" ? "local(~/.codex)" : "default"),
+        keySource,
+        method: String(method || "POST").toUpperCase(),
+        path: String(reqPath || ""),
+        model: modelKey,
+        status: Number(status || 500) || 500,
+        latencyMs: Math.round(Math.max(0, Number(latencyMs || 0) || 0)),
+        errorType: String(errorType || ""),
+        errorCode: String(errorCode || ""),
+        message: cleanErr || `HTTP ${status}`,
+      })
+      if (gs.errorLogs.length > MAX_ERROR_LOGS) {
+        gs.errorLogs = gs.errorLogs.slice(-MAX_ERROR_LOGS)
+      }
     }
 
     if (accountId) {
@@ -719,7 +795,7 @@ export class GatewayStateStore {
         as.totalLatencyMs += Math.max(0, Number(latencyMs || 0) || 0)
         as.lastUsedAt = nowIso
         as.lastModel = modelKey
-        if (!ok && error) as.lastError = String(error).slice(0, 160)
+        if (!ok && cleanErr) as.lastError = cleanErr.slice(0, 160)
         else if (ok) as.lastError = ""
       }
     }
@@ -728,10 +804,17 @@ export class GatewayStateStore {
   }
 
   resetStats() {
-    this.state.stats = emptyGlobalStats()
+    const prevErrors = Array.isArray(this.state.stats?.errorLogs) ? this.state.stats.errorLogs : []
+    this.state.stats = { ...emptyGlobalStats(), errorLogs: prevErrors }
     for (const acct of this.state.accounts) {
       acct.stats = emptyAccountStats()
     }
+    this._save()
+  }
+
+  resetErrorLogs() {
+    if (!this.state.stats) this.state.stats = emptyGlobalStats()
+    this.state.stats.errorLogs = []
     this._save()
   }
 }
@@ -835,7 +918,13 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
 
   if (!webRes.body) {
     nodeRes.end()
-    onFinish?.({ status: webRes.status, usage: null, error: webRes.ok ? "" : `HTTP ${webRes.status}` })
+    onFinish?.({
+      status: webRes.status,
+      usage: null,
+      error: webRes.ok ? "" : `HTTP ${webRes.status}`,
+      errorType: "",
+      errorCode: "",
+    })
     return
   }
 
@@ -847,6 +936,8 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
   let jsonBytes = 0
   let capturedUsage = null
   let capturedError = ""
+  let capturedErrorType = ""
+  let capturedErrorCode = ""
   let finished = false
 
   const emitFinish = () => {
@@ -856,11 +947,21 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
       try {
         const parsed = JSON.parse(Buffer.concat(jsonChunks).toString("utf8"))
         if (parsed?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, parsed.usage)
-        if (!webRes.ok && parsed?.error?.message) capturedError = String(parsed.error.message)
+        if (!webRes.ok && parsed?.error) {
+          if (parsed.error.message) capturedError = String(parsed.error.message)
+          if (parsed.error.type) capturedErrorType = String(parsed.error.type)
+          if (parsed.error.code) capturedErrorCode = String(parsed.error.code)
+        }
       } catch {}
     }
     if (!webRes.ok && !capturedError) capturedError = `HTTP ${webRes.status}`
-    onFinish?.({ status: webRes.status, usage: capturedUsage, error: capturedError })
+    onFinish?.({
+      status: webRes.status,
+      usage: capturedUsage,
+      error: capturedError,
+      errorType: capturedErrorType,
+      errorCode: capturedErrorCode,
+    })
   }
 
   const processSseLine = (line) => {
@@ -872,8 +973,11 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
       if (obj?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.usage)
       if (obj?.response?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.response.usage)
       if (obj?.message?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.message.usage)
-      if (obj?.type === "error" && (obj?.message || obj?.error?.message)) {
-        capturedError = String(obj.message || obj.error?.message)
+      if (obj?.type === "error" || obj?.error) {
+        const errObj = obj?.error && typeof obj.error === "object" ? obj.error : obj
+        if (errObj?.message) capturedError = String(errObj.message)
+        if (errObj?.type) capturedErrorType = String(errObj.type)
+        if (errObj?.code) capturedErrorCode = String(errObj.code)
       }
     } catch {}
   }
@@ -1321,6 +1425,7 @@ export async function createGatewayServer({
           stats: {
             ...store.state.stats,
             recent: [...store.state.stats.recent].reverse(),
+            errorLogs: [...(store.state.stats.errorLogs || [])].reverse(),
           },
           accounts,
         })
@@ -1328,6 +1433,21 @@ export async function createGatewayServer({
 
       if (method === "POST" && pathname === "/admin/stats/reset") {
         store.resetStats()
+        return sendJson(res, 200, { ok: true })
+      }
+
+      if (method === "GET" && pathname === "/admin/errors") {
+        const logs = [...(store.state.stats.errorLogs || [])].reverse()
+        return sendJson(res, 200, {
+          ok: true,
+          count: logs.length,
+          max: MAX_ERROR_LOGS,
+          errorLogs: logs,
+        })
+      }
+
+      if (method === "POST" && pathname === "/admin/errors/reset") {
+        store.resetErrorLogs()
         return sendJson(res, 200, { ok: true })
       }
 
@@ -1474,6 +1594,17 @@ export async function createGatewayServer({
         routedAccount = authCheck.account
         keySource = "account-key"
         if (!routedAccount.enabled) {
+          store.recordErrorLog({
+            accountId: routedAccount.id,
+            accountLabel: routedAccount.label,
+            keySource,
+            method,
+            path: targetPath,
+            status: 403,
+            errorType: "permission_error",
+            errorCode: "account_disabled",
+            message: "This API key's account has been disabled.",
+          })
           return sendJson(res, 403, {
             error: { message: "This API key's account has been disabled.", type: "permission_error" },
           })
@@ -1486,6 +1617,17 @@ export async function createGatewayServer({
             return sendJson(res, 404, { error: { message: "Requested account not found", type: "not_found_error" } })
           }
           if (!routedAccount.enabled) {
+            store.recordErrorLog({
+              accountId: routedAccount.id,
+              accountLabel: routedAccount.label,
+              keySource: authCheck.mode === "session" ? "ui-session" : "admin-select",
+              method,
+              path: targetPath,
+              status: 403,
+              errorType: "permission_error",
+              errorCode: "account_disabled",
+              message: "Requested account is disabled",
+            })
             return sendJson(res, 403, { error: { message: "Requested account is disabled", type: "permission_error" } })
           }
           keySource = authCheck.mode === "session" ? "ui-session" : "admin-select"
@@ -1504,9 +1646,21 @@ export async function createGatewayServer({
       }
 
       if (!loader) {
+        const msg = "Upstream Codex credentials are not configured. Import credentials via Web UI or POST /admin/accounts/import."
+        store.recordErrorLog({
+          accountId: routedAccount?.id || "",
+          accountLabel: routedAccount?.label || "",
+          keySource,
+          method,
+          path: targetPath,
+          status: 503,
+          errorType: "service_unavailable_error",
+          errorCode: "credentials_missing",
+          message: msg,
+        })
         return sendJson(res, 503, {
           error: {
-            message: "Upstream Codex credentials are not configured. Import credentials via Web UI or POST /admin/accounts/import.",
+            message: msg,
             type: "service_unavailable_error",
           },
         })
@@ -1543,24 +1697,52 @@ export async function createGatewayServer({
 
       const shouldRecordStats = targetPath !== "/v1/models"
       await pipeWebResponse(webRes, res, {
-        onFinish: shouldRecordStats
-          ? ({ status, usage, error }) => {
-              store.recordRequestStats({
-                accountId: routedAccount?.id || "",
-                accountLabel: routedAccount?.label || "",
-                keySource,
-                path: targetPath,
-                model: reqModel,
-                status,
-                latencyMs: Date.now() - startedAt,
-                usage,
-                error,
-              })
-            }
-          : undefined,
+        onFinish: ({ status, usage, error, errorType, errorCode }) => {
+          const latencyMs = Date.now() - startedAt
+          if (shouldRecordStats) {
+            store.recordRequestStats({
+              accountId: routedAccount?.id || "",
+              accountLabel: routedAccount?.label || "",
+              keySource,
+              method,
+              path: targetPath,
+              model: reqModel,
+              status,
+              latencyMs,
+              usage,
+              error,
+              errorType,
+              errorCode,
+            })
+          } else if (status >= 400 || error) {
+            store.recordErrorLog({
+              accountId: routedAccount?.id || "",
+              accountLabel: routedAccount?.label || "",
+              keySource,
+              method,
+              path: targetPath,
+              model: reqModel,
+              status,
+              latencyMs,
+              errorType,
+              errorCode,
+              message: error || `HTTP ${status}`,
+            })
+          }
+        },
       })
     } catch (err) {
       if (err?.statusCode === 413) {
+        if (normalizeGatewayPath(pathname)) {
+          store.recordErrorLog({
+            method,
+            path: pathname,
+            status: 413,
+            errorType: "invalid_request_error",
+            errorCode: "payload_too_large",
+            message: "Request body too large",
+          })
+        }
         return sendJson(res, 413, { error: { message: "Request body too large", type: "invalid_request_error" } })
       }
       if (reqAbort.signal.aborted || err?.name === "AbortError") {
@@ -1569,6 +1751,15 @@ export async function createGatewayServer({
       }
       console.error(`[gateway] ${method} ${pathname} error:`, err?.message || "Internal error")
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500
+      if (normalizeGatewayPath(pathname)) {
+        store.recordErrorLog({
+          method,
+          path: pathname,
+          status,
+          errorType: status >= 500 ? "server_error" : "invalid_request_error",
+          message: err?.message || "Gateway internal error",
+        })
+      }
       return sendJson(res, status, {
         error: {
           message: status >= 500 ? "Gateway internal error" : err?.message || "Request failed",
