@@ -854,7 +854,7 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
   assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "Codex Aeon · GPT-6.2-Astra")
-  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["text", "image"])
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["image"])
 })
 
 test("readMagpieCodexAuth reads codex entry from Magpie logins.json", () => {

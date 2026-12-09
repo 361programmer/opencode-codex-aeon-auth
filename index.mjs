@@ -70,7 +70,10 @@ function toConfigModel(m) {
     },
     modalities: {
       input: m.image !== false ? ["text", "image"] : ["text"],
-      output: m.imageOutput ? ["text", "image"] : ["text"],
+      // Image-generation models are picked by Magpie's drawer matching only
+      // when the model declares images as its output. Keep them image-only:
+      // a text+image declaration is treated as an ordinary chat model.
+      output: m.imageOutput ? ["image"] : ["text"],
     },
     variants,
     provider: {
@@ -106,7 +109,7 @@ function toRuntimeModel(m) {
       attachment: m.image !== false,
       toolcall: true,
       input: { text: true, image: m.image !== false, audio: false, video: false, pdf: false },
-      output: { text: true, image: Boolean(m.imageOutput), audio: false, video: false, pdf: false },
+      output: { text: !m.imageOutput, image: Boolean(m.imageOutput), audio: false, video: false, pdf: false },
       interleaved: false,
     },
     variants,
