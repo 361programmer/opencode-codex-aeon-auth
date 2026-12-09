@@ -5,7 +5,7 @@ import path from "node:path"
 import fs from "node:fs"
 import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS, resolveUpstreamModel, VIRTUAL_IMAGE_MODELS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readMagpieCodexAuth, refreshOAuthToken, resolveUpstreamCredential } from "../lib/auth.mjs"
-import { AeonChildSessionManager, normalizeToolOutputItems, truncateTextHeadTail } from "../lib/aeon-client.mjs"
+import { AeonChildSessionManager, iterNdjsonEnvelopes, normalizeToolOutputItems, truncateTextHeadTail } from "../lib/aeon-client.mjs"
 import {
   parseResponsesRequest,
   parseChatRequest,
@@ -249,6 +249,23 @@ test("Images API requests draw through the chat pipeline and return b64_json", a
     ["QUJD"],
   )
   assert.deepEqual(imagesFromChatCompletion({ choices: [{ message: { content: "hi" } }] }), [])
+})
+
+test("NDJSON envelope reader accepts multi-megabyte image lines split across chunks", async () => {
+  const payload = "A".repeat(8 * 1024 * 1024)
+  const line = JSON.stringify({ result: { event: { image: payload } } })
+  const bytes = new TextEncoder().encode(line)
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 1_000_000))
+      controller.enqueue(bytes.slice(1_000_000))
+      controller.close()
+    },
+  })
+  const envs = []
+  for await (const env of iterNdjsonEnvelopes(body)) envs.push(env)
+  assert.equal(envs.length, 1)
+  assert.equal(envs[0].result.event.image.length, payload.length)
 })
 
 test("normalizeEffort, normalizeServiceTier, and stripProviderPrefix handle ultra, fast, priority, and prefixes", () => {
