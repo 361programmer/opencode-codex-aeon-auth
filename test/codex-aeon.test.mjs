@@ -5,8 +5,17 @@ import path from "node:path"
 import fs from "node:fs"
 import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readMagpieCodexAuth, refreshOAuthToken, resolveUpstreamCredential } from "../lib/auth.mjs"
-import { AeonChildSessionManager } from "../lib/aeon-client.mjs"
-import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest } from "../lib/translator.mjs"
+import { AeonChildSessionManager, normalizeToolOutputItems, truncateTextHeadTail } from "../lib/aeon-client.mjs"
+import {
+  parseResponsesRequest,
+  parseChatRequest,
+  parseAnthropicRequest,
+  executeProtocolRequest,
+  resolveClientToolCall,
+  extractToolOutputText,
+  computeHistoryCharBudget,
+  formatConversationToInput,
+} from "../lib/translator.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 import * as opencodeV1 from "../opencode.mjs"
 import opencodeV2 from "../opencode2.mjs"
@@ -920,7 +929,7 @@ test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of 
   assert.match(aJson.error.message, /at capacity/i)
 })
 
-test("normalizeDynamicTools flattens namespace groups and converts freeform custom tools", () => {
+test("normalizeDynamicTools preserves namespace groups and aliases reserved tool/namespace names", () => {
   const parsed = parseResponsesRequest({
     model: "gpt-6.2-astra",
     input: "hi",
@@ -948,13 +957,15 @@ test("normalizeDynamicTools flattens namespace groups and converts freeform cust
     ],
   })
 
-  const names = parsed.dynamicTools.map((t) => t.function.name)
+  const topNames = parsed.dynamicTools.filter((t) => t.function).map((t) => t.function.name)
   // exec_command / exec are the cloud backend's built-in names, so they are
   // registered under a client_ alias and restored on the way out.
-  assert.deepEqual(names, ["client_exec_command", "spawn_agent", "wait_agent", "client_exec"])
-  assert.equal(names.includes("collaboration"), false)
+  assert.deepEqual(topNames, ["client_exec_command", "client_exec"])
+  const group = parsed.dynamicTools.find((t) => t.namespace)
+  assert.equal(group.namespace.name, "client_collaboration")
+  assert.deepEqual(group.namespace.tools.values.map((t) => t.function.name), ["spawn_agent", "wait_agent"])
 
-  const exec = parsed.dynamicTools.find((t) => t.function.name === "client_exec")
+  const exec = parsed.dynamicTools.find((t) => t.function?.name === "client_exec")
   assert.equal(exec.function.inputSchema.properties.input.type, "string")
   assert.deepEqual(exec.function.inputSchema.required, ["input"])
   assert.match(exec.function.description, /raw tool input/)
@@ -963,11 +974,13 @@ test("normalizeDynamicTools flattens namespace groups and converts freeform cust
   assert.equal(parsed.toolNameMap.get("client_exec_command"), "exec_command")
   assert.equal(parsed.toolAliasMap.get("exec"), "client_exec")
   assert.equal(parsed.toolAliasMap.get("exec_command"), "client_exec_command")
+  assert.equal(parsed.toolAliasMap.get("ns::collaboration"), "client_collaboration")
+  assert.equal(parsed.toolMetaMap.get("client_collaboration::spawn_agent").originalNamespace, "collaboration")
   const instructions = [parsed.baseInstructions, parsed.developerInstructions].filter(Boolean).join("\n")
   assert.match(instructions, /client_exec_command/)
-  assert.match(instructions, /server-side built-in tools are unavailable/)
+  assert.match(instructions, /NO execution environment/)
 
-  // Nested freeform tools inside a group are preserved as custom tools too.
+  // Nested freeform tools inside a group are preserved as namespaced custom tools too.
   const nested = parseResponsesRequest({
     model: "gpt-6.2-astra",
     input: "hi",
@@ -979,8 +992,92 @@ test("normalizeDynamicTools flattens namespace groups and converts freeform cust
       },
     ],
   })
-  assert.deepEqual(nested.dynamicTools.map((t) => t.function.name), ["client_exec"])
-  assert.equal(nested.customToolNames.has("client_exec"), true)
+  const nestedGroup = nested.dynamicTools.find((t) => t.namespace)
+  assert.equal(nestedGroup.namespace.name, "client_functions")
+  assert.deepEqual(nestedGroup.namespace.tools.values.map((t) => t.function.name), ["exec"])
+  assert.equal(nested.customToolNames.has("exec"), true)
+  assert.equal(nested.toolMetaMap.get("client_functions::exec").kind, "custom")
+})
+
+test("resolveClientToolCall restores names, namespaces, and freeform payloads", () => {
+  const parsed = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    input: "hi",
+    tools: [
+      {
+        type: "namespace",
+        name: "collaboration",
+        tools: [{ type: "function", name: "spawn_agent", parameters: { type: "object", properties: {} } }],
+      },
+      { type: "custom", name: "exec", format: { type: "text" } },
+    ],
+  })
+
+  const fn = resolveClientToolCall(
+    { name: "spawn_agent", namespace: "client_collaboration", argumentsObj: { task: "x" }, argumentsJson: '{"task":"x"}' },
+    parsed.toolMetaMap,
+  )
+  assert.equal(fn.name, "spawn_agent")
+  assert.equal(fn.namespace, "collaboration")
+  assert.equal(fn.kind, "function")
+
+  const custom = resolveClientToolCall(
+    { name: "client_exec", namespace: "", argumentsObj: { input: "console.log(1)" }, argumentsJson: '{"input":"console.log(1)"}' },
+    parsed.toolMetaMap,
+  )
+  assert.equal(custom.name, "exec")
+  assert.equal(custom.kind, "custom")
+  assert.equal(custom.customInput, "console.log(1)")
+
+  // Without metadata, only reserved names are unaliased.
+  assert.equal(resolveClientToolCall({ name: "client_shell" }, null).name, "shell")
+  assert.equal(resolveClientToolCall({ name: "client_my_custom" }, null).name, "client_my_custom")
+})
+
+test("tool outputs are capped head+tail and inline data URIs are stripped", () => {
+  const big = "A".repeat(2000)
+  const out = extractToolOutputText(big, 500)
+  assert.equal(out.length, 500)
+  assert.match(out, /truncated \d+ chars of 2000 total/)
+
+  const withImage = `before data:image/png;base64,${"A".repeat(600)} after`
+  assert.equal(extractToolOutputText(withImage).includes("data:image"), false)
+
+  const parts = extractToolOutputText([{ type: "text", text: "hello" }, { type: "image_url", image_url: { url: "x" } }])
+  assert.match(parts, /hello/)
+  assert.match(parts, /\[image omitted\]/)
+
+  const items = normalizeToolOutputItems("B".repeat(1000), { maxChars: 200 })
+  assert.match(items[0].inputText.text, /truncated/)
+  assert.equal(truncateTextHeadTail("short", 100), "short")
+})
+
+test("history stays within the model budget and oversized tool results are truncated", () => {
+  const turns = []
+  for (let i = 0; i < 30; i++) {
+    turns.push({ role: i % 2 ? "assistant" : "user", text: `turn ${i} ${"x".repeat(1000)}`, images: [] })
+  }
+  const items = formatConversationToInput(turns, { maxChars: 12000 })
+  const text = items[0].text.text
+  assert.ok(text.length < 14000, `history should be trimmed, got ${text.length}`)
+  assert.match(text, /Earlier conversation history omitted/)
+  assert.match(text, /turn 29 /)
+
+  const parsed = parseResponsesRequest({
+    model: "gpt-6.2-sol",
+    input: [{ type: "function_call_output", call_id: "c1", output: "Z".repeat(200000) }],
+  })
+  const serialized = parsed.inputItems[0].text.text
+  assert.ok(serialized.length < 100000)
+  assert.match(serialized, /truncated/)
+})
+
+test("computeHistoryCharBudget scales with the model context window", () => {
+  const base = { baseInstructions: "", developerInstructions: "", dynamicTools: [] }
+  const astra = computeHistoryCharBudget({ model: "gpt-6.2-astra", ...base })
+  const sol = computeHistoryCharBudget({ model: "gpt-6.2-sol", ...base })
+  assert.ok(astra > 0)
+  assert.ok(sol > astra)
 })
 
 function makeMockCustomToolFetch() {
