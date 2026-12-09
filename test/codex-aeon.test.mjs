@@ -11,6 +11,8 @@ import {
   parseChatRequest,
   parseAnthropicRequest,
   executeProtocolRequest,
+  executeImagesRequest,
+  imagesFromChatCompletion,
   resolveClientToolCall,
   extractToolOutputText,
   computeHistoryCharBudget,
@@ -224,6 +226,29 @@ test("server-side image generation surfaces across protocols", async () => {
   assert.match(sseText, /"type":"image_generation_call"/)
   assert.match(sseText, /event: response\.output_item\.done/)
   assert.equal(sseText.includes('"type":"message"'), false)
+})
+
+test("Images API requests draw through the chat pipeline and return b64_json", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-1" }
+  const { fetchImpl } = makeMockImageFetch()
+  const mgr = new AeonChildSessionManager()
+
+  const res = await executeImagesRequest(
+    { model: "gpt-image-2", prompt: "draw an apple", n: 1 },
+    cred,
+    { fetchImpl, sessionManager: mgr, warmPool: false },
+  )
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.ok(Number.isFinite(body.created))
+  assert.equal(body.data.length, 1)
+  assert.match(body.data[0].b64_json, /^iVBOR/)
+
+  assert.deepEqual(
+    imagesFromChatCompletion({ choices: [{ message: { images: [{ image_url: { url: "data:image/png;base64,QUJD" } }] } }] }),
+    ["QUJD"],
+  )
+  assert.deepEqual(imagesFromChatCompletion({ choices: [{ message: { content: "hi" } }] }), [])
 })
 
 test("normalizeEffort, normalizeServiceTier, and stripProviderPrefix handle ultra, fast, priority, and prefixes", () => {

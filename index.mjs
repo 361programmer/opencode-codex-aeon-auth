@@ -21,6 +21,7 @@ import {
 } from "./lib/aeon-client.mjs"
 import {
   buildModelsListResponse,
+  executeImagesRequest,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
@@ -437,6 +438,22 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
               reasoningSummary: getBoolOption(magpie, "reasoning_summary", true),
             }
             const warmPool = getBoolOption(magpie, "warm_thread_pool", true)
+            const onComplete = ({ model, usage }) => {
+              if (usage && typeof magpie?.usage === "function") {
+                try {
+                  magpie.usage(PROVIDER_ID, {
+                    model,
+                    inputTokens: usage.inputTokens,
+                    cachedInputTokens: usage.cachedInputTokens,
+                    outputTokens: usage.outputTokens,
+                  })
+                } catch {}
+              }
+            }
+
+            if (/\/images\/generations\/?$/i.test(pathname)) {
+              return executeImagesRequest(body, liveCred, { warmPool, signal, defaults, onComplete })
+            }
 
             let parsed
             if (/\/responses\/?$/i.test(pathname)) {
@@ -450,18 +467,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
             return executeProtocolRequest(parsed, liveCred, {
               warmPool,
               signal,
-              onComplete({ model, usage }) {
-                if (usage && typeof magpie?.usage === "function") {
-                  try {
-                    magpie.usage(PROVIDER_ID, {
-                      model,
-                      inputTokens: usage.inputTokens,
-                      cachedInputTokens: usage.cachedInputTokens,
-                      outputTokens: usage.outputTokens,
-                    })
-                  } catch {}
-                }
-              },
+              onComplete,
             })
           },
         }
