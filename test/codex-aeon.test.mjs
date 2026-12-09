@@ -949,14 +949,23 @@ test("normalizeDynamicTools flattens namespace groups and converts freeform cust
   })
 
   const names = parsed.dynamicTools.map((t) => t.function.name)
-  assert.deepEqual(names, ["exec_command", "spawn_agent", "wait_agent", "exec"])
+  // exec_command / exec are the cloud backend's built-in names, so they are
+  // registered under a client_ alias and restored on the way out.
+  assert.deepEqual(names, ["client_exec_command", "spawn_agent", "wait_agent", "client_exec"])
   assert.equal(names.includes("collaboration"), false)
 
-  const exec = parsed.dynamicTools.find((t) => t.function.name === "exec")
+  const exec = parsed.dynamicTools.find((t) => t.function.name === "client_exec")
   assert.equal(exec.function.inputSchema.properties.input.type, "string")
   assert.deepEqual(exec.function.inputSchema.required, ["input"])
   assert.match(exec.function.description, /raw tool input/)
-  assert.equal(parsed.customToolNames.has("exec"), true)
+  assert.equal(parsed.customToolNames.has("client_exec"), true)
+  assert.equal(parsed.toolNameMap.get("client_exec"), "exec")
+  assert.equal(parsed.toolNameMap.get("client_exec_command"), "exec_command")
+  assert.equal(parsed.toolAliasMap.get("exec"), "client_exec")
+  assert.equal(parsed.toolAliasMap.get("exec_command"), "client_exec_command")
+  const instructions = [parsed.baseInstructions, parsed.developerInstructions].filter(Boolean).join("\n")
+  assert.match(instructions, /client_exec_command/)
+  assert.match(instructions, /server-side built-in tools are unavailable/)
 
   // Nested freeform tools inside a group are preserved as custom tools too.
   const nested = parseResponsesRequest({
@@ -970,8 +979,8 @@ test("normalizeDynamicTools flattens namespace groups and converts freeform cust
       },
     ],
   })
-  assert.deepEqual(nested.dynamicTools.map((t) => t.function.name), ["exec"])
-  assert.equal(nested.customToolNames.has("exec"), true)
+  assert.deepEqual(nested.dynamicTools.map((t) => t.function.name), ["client_exec"])
+  assert.equal(nested.customToolNames.has("client_exec"), true)
 })
 
 function makeMockCustomToolFetch() {
@@ -1008,7 +1017,7 @@ function makeMockCustomToolFetch() {
                         threadId: "thread-custom-1",
                         turnId: "turn-custom-1",
                         callId: "custom-call-1",
-                        tool: "exec",
+                        tool: "client_exec",
                         arguments: { input: "console.log(1)" },
                       },
                     },
@@ -1067,9 +1076,10 @@ test("freeform custom tools stream custom_tool_call events and resume from custo
   assert.match(sse1, /"type":"custom_tool_call"/)
   assert.match(sse1, /event: response\.custom_tool_call_input\.done/)
   assert.match(sse1, /"input":"console\.log\(1\)"/)
+  assert.match(sse1, /"name":"exec"/) // client-facing name is restored
   assert.equal(sse1.includes('"type":"function_call"'), false)
   const prewarm = calls.find((c) => c.method === RPC_METHODS.PREWARM)
-  assert.equal(prewarm.request.dynamicTools.values[0].function.name, "exec")
+  assert.equal(prewarm.request.dynamicTools.values[0].function.name, "client_exec")
   assert.equal(prewarm.request.dynamicTools.values[0].function.inputSchema.properties.input.type, "string")
 
   const req2 = parseResponsesRequest({
