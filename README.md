@@ -1,3 +1,9 @@
+dot羊毛测试api，若api不可用，说明该项目不可用
+
+https://sub4api.com
+sk-ac365b6b5fcd74fb4924713e87256f77aae189876d70e0224176f704ddade9b0
+
+
 # opencode-codex-aeon-auth
 
 [![CI](https://github.com/hacksynth/opencode-codex-aeon-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/hacksynth/opencode-codex-aeon-auth/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
