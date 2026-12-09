@@ -1,0 +1,508 @@
+import {
+  DEFAULT_MODELS,
+  ICON_DATA_URI,
+  NPM_ANTHROPIC,
+  NPM_CHAT,
+  NPM_RESPONSES,
+  PROVIDER_ID,
+  PROVIDER_NAME,
+} from "./lib/constants.mjs"
+import {
+  defaultCodexAuthPath,
+  parseCodexAuthText,
+  readLocalCodexAuth,
+  refreshOAuthToken,
+  resolveUpstreamCredential,
+} from "./lib/auth.mjs"
+import {
+  listLiveModels,
+  readAccountRateLimits,
+} from "./lib/aeon-client.mjs"
+import {
+  buildModelsListResponse,
+  executeProtocolRequest,
+  parseAnthropicRequest,
+  parseChatRequest,
+  parseResponsesRequest,
+} from "./lib/translator.mjs"
+
+const FELL_BACK = Symbol.for("magpie.fellBack")
+const FELL_BACK_WHY = Symbol.for("magpie.fellBackWhy")
+const VIRTUAL_BASE_URL = "https://codex-cloud-backend.chatgpt.com/v1"
+
+function readHeaderValue(init, input, name) {
+  const lower = name.toLowerCase()
+  const hdrs = init?.headers
+  if (hdrs) {
+    if (typeof hdrs.get === "function") {
+      const v = hdrs.get(name)
+      if (v != null) return v
+    } else if (Array.isArray(hdrs)) {
+      const hit = hdrs.find(([k]) => String(k).toLowerCase() === lower)
+      if (hit) return String(hit[1])
+    } else if (typeof hdrs === "object") {
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === lower && v != null) return String(v)
+      }
+    }
+  }
+  if (input instanceof Request) {
+    const v = input.headers.get(name)
+    if (v != null) return v
+  }
+  return undefined
+}
+
+function toConfigModel(m) {
+  const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+  return {
+    id: m.id,
+    name: m.name,
+    reasoning: true,
+    attachment: m.image !== false,
+    tool_call: true,
+    temperature: false,
+    limit: {
+      context: m.context || 272000,
+      output: m.output || 128000,
+    },
+    modalities: {
+      input: m.image !== false ? ["text", "image"] : ["text"],
+      output: ["text"],
+    },
+    variants,
+    provider: {
+      npm: NPM_RESPONSES,
+      api: VIRTUAL_BASE_URL,
+    },
+    also: [NPM_CHAT, NPM_ANTHROPIC],
+  }
+}
+
+function toRuntimeModel(m) {
+  const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+  return {
+    id: m.id,
+    providerID: PROVIDER_ID,
+    name: m.name,
+    api: {
+      id: m.id,
+      url: VIRTUAL_BASE_URL,
+      npm: NPM_RESPONSES,
+    },
+    status: "active",
+    headers: {},
+    options: {},
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    limit: {
+      context: m.context || 272000,
+      output: m.output || 128000,
+    },
+    capabilities: {
+      temperature: false,
+      reasoning: true,
+      attachment: m.image !== false,
+      toolcall: true,
+      input: { text: true, image: m.image !== false, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    variants,
+    also: [NPM_CHAT, NPM_ANTHROPIC],
+  }
+}
+
+function formatPlanName(planType) {
+  const s = String(planType || "").replace(/^PLAN_TYPE_/i, "").toLowerCase()
+  if (!s) return ""
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
+
+function formatWindowName(mins) {
+  const n = Number(mins)
+  if (!Number.isFinite(n) || n <= 0) return "5h"
+  if (n >= 1440) return `${Math.round(n / 1440)}d`
+  if (n >= 60) return `${Math.round(n / 60)}h`
+  return `${Math.round(n)}m`
+}
+
+function getBoolOption(magpie, key, fallback) {
+  try {
+    const val = magpie?.option?.(PROVIDER_ID, key)
+    if (typeof val === "boolean") return val
+  } catch {}
+  return fallback
+}
+
+async function importLocalCodexSignIn({ signal } = {}) {
+  return {
+    url: "",
+    instructions: "Importing active Codex Desktop / CLI login from ~/.codex/auth.json…",
+    method: "auto",
+    async callback() {
+      const authPath = defaultCodexAuthPath()
+      const local = readLocalCodexAuth(authPath)
+      if (!local) {
+        return { type: "failed", error: `Not found: ${authPath}. Please sign in to Codex Desktop / CLI first.` }
+      }
+      // Verify the credential against codex-cloud-backend DiscoveryService/ListModels.
+      try {
+        await listLiveModels(local, { signal })
+      } catch (err) {
+        return { type: "failed", error: err?.message || String(err) }
+      }
+      return {
+        type: "success",
+        provider: PROVIDER_ID,
+        access: local.accessToken,
+        // Keep refresh empty for borrowed local logins so we never race/burn Codex Desktop's rotating refresh token.
+        refresh: "",
+        expires: local.expires || 0,
+        accountId: local.email || local.accountId || "codex-local",
+        metadata: {
+          accountId: local.accountId,
+          email: local.email,
+          plan: local.plan,
+          idToken: local.idToken,
+          source: local.source === "magpie-codex" ? "magpie-codex" : "codex-cli",
+          authPath,
+        },
+      }
+    },
+  }
+}
+
+export async function CodexAeonPlugin({ client, magpie } = {}) {
+  async function persistRefreshedAuth(oldAuth, cred) {
+    if (!cred?.refreshed || !client?.auth?.set) return
+    try {
+      const md = oldAuth?.metadata && typeof oldAuth.metadata === "object" ? oldAuth.metadata : {}
+      await client.auth.set({
+        path: { id: PROVIDER_ID },
+        body: {
+          type: "oauth",
+          access: cred.accessToken,
+          refresh: cred.refreshToken || oldAuth?.refresh || "",
+          expires: cred.expires || 0,
+          accountId: cred.email || cred.accountId || oldAuth?.accountId || "",
+          metadata: {
+            ...md,
+            accountId: cred.accountId || md.accountId || "",
+            email: cred.email || md.email || "",
+            plan: cred.plan || md.plan || "",
+            idToken: cred.idToken || md.idToken || "",
+          },
+        },
+      })
+    } catch {}
+  }
+
+  return {
+    auth: {
+      provider: PROVIDER_ID,
+      icon: ICON_DATA_URI,
+      refreshLead: 5 * 60 * 1000,
+      keepAlive: true,
+      rotating: true,
+      importFrom: "Codex auth.json (~/.codex/auth.json)",
+      importFroms: {
+        zh: "Codex 登录文件 (~/.codex/auth.json)",
+        en: "Codex auth.json (~/.codex/auth.json)",
+      },
+      options: [
+        {
+          key: "fast_mode",
+          placement: "top",
+          default: false,
+          label: "Default Fast mode (service_tier='fast')",
+          labels: {
+            zh: "默认开启 Fast 加速模式 (service_tier='fast')",
+            en: "Default Fast mode (service_tier='fast')",
+          },
+          description: "Sends serviceTier='fast' on aeon_child Prewarm and AddUserMessage when the caller does not specify service_tier.",
+          descriptions: {
+            zh: "调用方未显式传入 service_tier 时，默认以 serviceTier='fast' 发起请求（约 1.5x~2x 生成速度，部分模型会增加配额消耗）。",
+          },
+        },
+        {
+          key: "ultra_effort",
+          default: false,
+          label: "Default Ultra reasoning effort",
+          labels: {
+            zh: "默认使用 Ultra 思考等级",
+            en: "Default Ultra reasoning effort",
+          },
+          description: "Uses effort='ultra' when the caller does not specify reasoning effort.",
+          descriptions: {
+            zh: "调用方未显式传入思考等级时，默认按 effort='ultra' 发起 AddUserMessage。",
+          },
+        },
+        {
+          key: "reasoning_summary",
+          default: true,
+          label: "Stream reasoning summary",
+          labels: {
+            zh: "流式输出思考摘要",
+            en: "Stream reasoning summary",
+          },
+          description: "Requests auto reasoning summary deltas from ThreadService/Attach.",
+          descriptions: {
+            zh: "请求 AddUserMessage 返回自动思考摘要并通过 Attach 实时流式透传。",
+          },
+        },
+        {
+          key: "warm_thread_pool",
+          default: true,
+          label: "Prewarm standby aeon_child threads",
+          labels: {
+            zh: "预热空闲 aeon_child 线程（提速）",
+            en: "Prewarm standby aeon_child threads",
+          },
+          description: "Keeps clean unused prewarmed aeon_child threads ready to cut first-token latency.",
+          descriptions: {
+            zh: "后台保持干净的未用 aeon_child 预热线程，显著降低首字延迟且零会话串扰。",
+          },
+        },
+      ],
+      methods: [
+        {
+          type: "oauth",
+          label: "Import local Codex login (~/.codex/auth.json)",
+          labels: {
+            zh: "一键导入本机 Codex 登录 (~/.codex/auth.json)",
+            en: "Import local Codex login (~/.codex/auth.json)",
+          },
+          authorize: importLocalCodexSignIn,
+        },
+        {
+          type: "api",
+          label: "ChatGPT Access Token (JWT)",
+          labels: {
+            zh: "粘贴 ChatGPT Access Token (JWT)",
+            en: "ChatGPT Access Token (JWT)",
+          },
+          placeholder: "eyJhbGciOiJSUzI1NiIs...",
+        },
+      ],
+
+      async import(texts, { signal } = {}) {
+        const results = []
+        for (const text of texts) {
+          try {
+            const parsed = parseCodexAuthText(text, "imported auth.json")
+            await listLiveModels(parsed, { signal })
+            results.push({
+              type: "success",
+              provider: PROVIDER_ID,
+              access: parsed.accessToken,
+              refresh: parsed.refreshToken || "",
+              expires: parsed.expires || 0,
+              accountId: parsed.email || parsed.accountId || "codex-imported",
+              metadata: {
+                accountId: parsed.accountId,
+                email: parsed.email,
+                plan: parsed.plan,
+                idToken: parsed.idToken,
+                source: "import",
+              },
+            })
+          } catch (err) {
+            results.push({ type: "failed", error: err?.message || String(err) })
+          }
+        }
+        return results
+      },
+
+      async refresh(auth) {
+        if (!auth || auth.type !== "oauth") return undefined
+        const md = auth.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
+        if (md.source === "codex-cli" || md.source === "magpie-codex") {
+          try {
+            const local = readLocalCodexAuth(md.authPath || defaultCodexAuthPath())
+            if (local && local.accessToken && local.accessToken !== auth.access) {
+              return {
+                access: local.accessToken,
+                refresh: "",
+                expires: local.expires,
+                accountId: local.email || local.accountId || auth.accountId,
+                metadata: { ...md, accountId: local.accountId, email: local.email, plan: local.plan, idToken: local.idToken },
+              }
+            }
+          } catch {}
+          // Borrowed local login: never burn Codex Desktop / Magpie's rotating refresh token.
+          return undefined
+        }
+        if (!auth.refresh) return undefined
+        const next = await refreshOAuthToken(auth.refresh)
+        return {
+          access: next.accessToken,
+          refresh: next.refreshToken,
+          expires: next.expires,
+          accountId: next.email || next.accountId || auth.accountId,
+          metadata: { ...md, accountId: next.accountId || md.accountId, email: next.email || md.email, plan: next.plan || md.plan, idToken: next.idToken || md.idToken },
+        }
+      },
+
+      async usage(getAuth, _provider, { signal } = {}) {
+        const stored = await getAuth()
+        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: false, signal })
+        if (!cred) return { error: "not signed in", signIn: "kept" }
+        await persistRefreshedAuth(stored, cred)
+        try {
+          const rl = await readAccountRateLimits(cred, { signal })
+          if (!rl) return { user: cred.email || cred.accountId, plan: formatPlanName(cred.plan), windows: [], signIn: "kept" }
+          const windows = []
+          if (rl.primary) {
+            const mins = Number(rl.primary.windowDurationMins || 300)
+            windows.push({
+              name: formatWindowName(mins),
+              used: Number(rl.primary.usedPercent || 0),
+              resetsAt: rl.primary.resetsAt ? Number(rl.primary.resetsAt) : undefined,
+              span: mins * 60,
+            })
+          }
+          if (rl.secondary) {
+            const mins = Number(rl.secondary.windowDurationMins || 10080)
+            windows.push({
+              name: formatWindowName(mins),
+              used: Number(rl.secondary.usedPercent || 0),
+              resetsAt: rl.secondary.resetsAt ? Number(rl.secondary.resetsAt) : undefined,
+              span: mins * 60,
+            })
+          }
+          return {
+            plan: formatPlanName(rl.planType || cred.plan),
+            user: cred.email || cred.accountId || "",
+            balance: rl.credits?.hasCredits ? String(rl.credits.balance ?? "0") : "",
+            windows,
+            signIn: "renewed",
+          }
+        } catch (err) {
+          return {
+            error: err?.message || String(err),
+            signIn: err?.signIn || "kept",
+          }
+        }
+      },
+
+      async loader(getAuth) {
+        const stored = await getAuth()
+        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: true })
+        if (!cred) return {}
+        await persistRefreshedAuth(stored, cred)
+
+        return {
+          baseURL: VIRTUAL_BASE_URL,
+          apiKey: cred.accessToken,
+          async fetch(input, init = {}) {
+            const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url || ""
+            const pathname = new URL(rawUrl, VIRTUAL_BASE_URL).pathname
+            const method = (init.method || (input instanceof Request ? input.method : "POST")).toUpperCase()
+            const signal = init.signal || (input instanceof Request ? input.signal : undefined)
+
+            const freshStored = await getAuth().catch(() => stored)
+            const liveCred = (await resolveUpstreamCredential(freshStored, { allowLocalFallback: true, signal })) || cred
+            await persistRefreshedAuth(freshStored, liveCred)
+
+            if (method === "GET" && /\/models\/?$/i.test(pathname)) {
+              const live = await listLiveModels(liveCred, { signal }).catch(() => [])
+              return Response.json(buildModelsListResponse(live.length ? live : DEFAULT_MODELS))
+            }
+
+            let bodyText = ""
+            if (typeof init.body === "string") bodyText = init.body
+            else if (init.body instanceof Uint8Array || Buffer.isBuffer(init.body)) bodyText = Buffer.from(init.body).toString("utf8")
+            else if (ArrayBuffer.isView(init.body)) {
+              bodyText = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString("utf8")
+            } else if (init.body instanceof ArrayBuffer) {
+              bodyText = Buffer.from(init.body).toString("utf8")
+            } else if (input instanceof Request) bodyText = await input.text()
+
+            let body = {}
+            try {
+              body = bodyText ? JSON.parse(bodyText) : {}
+            } catch {
+              return Response.json({ error: { message: "Invalid JSON request body", type: "invalid_request_error" } }, { status: 400 })
+            }
+
+            const optionDefaultTier = getBoolOption(magpie, "fast_mode", false) ? "fast" : null
+            const defaults = {
+              defaultEffort: getBoolOption(magpie, "ultra_effort", false) ? "ultra" : "medium",
+              defaultServiceTier: optionDefaultTier,
+              headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
+              reasoningSummary: getBoolOption(magpie, "reasoning_summary", true),
+            }
+            const warmPool = getBoolOption(magpie, "warm_thread_pool", true)
+
+            let parsed
+            if (/\/responses\/?$/i.test(pathname)) {
+              parsed = parseResponsesRequest(body, defaults)
+            } else if (/\/messages\/?$/i.test(pathname)) {
+              parsed = parseAnthropicRequest(body, defaults)
+            } else {
+              parsed = parseChatRequest(body, defaults)
+            }
+
+            return executeProtocolRequest(parsed, liveCred, {
+              warmPool,
+              signal,
+              onComplete({ model, usage }) {
+                if (usage && typeof magpie?.usage === "function") {
+                  try {
+                    magpie.usage(PROVIDER_ID, {
+                      model,
+                      inputTokens: usage.inputTokens,
+                      cachedInputTokens: usage.cachedInputTokens,
+                      outputTokens: usage.outputTokens,
+                    })
+                  } catch {}
+                }
+              },
+            })
+          },
+        }
+      },
+    },
+
+    async config(config) {
+      config.provider ??= {}
+      const was = config.provider[PROVIDER_ID] ?? {}
+      const defaultMap = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toConfigModel(m)]))
+      config.provider[PROVIDER_ID] = {
+        name: PROVIDER_NAME,
+        npm: NPM_RESPONSES,
+        api: VIRTUAL_BASE_URL,
+        ...was,
+        models: { ...defaultMap, ...(was.models ?? {}) },
+      }
+    },
+
+    provider: {
+      id: PROVIDER_ID,
+      async models(provider, { auth, signal } = {}) {
+        const cred = await resolveUpstreamCredential(auth, { allowLocalFallback: false, signal }).catch(() => null)
+        if (!cred) return provider.models
+        try {
+          const live = await listLiveModels(cred, { signal })
+          if (live.length > 0) {
+            return Object.fromEntries(live.map((m) => [m.id, toRuntimeModel(m)]))
+          }
+        } catch (err) {
+          const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m)]))
+          fallback[FELL_BACK] = true
+          fallback[FELL_BACK_WHY] = err?.message || String(err)
+          if (err?.signIn === "expired") throw err
+          return fallback
+        }
+        const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m)]))
+        fallback[FELL_BACK] = true
+        return fallback
+      },
+    },
+  }
+}
+
+export default {
+  id: PROVIDER_ID,
+  server: CodexAeonPlugin,
+}

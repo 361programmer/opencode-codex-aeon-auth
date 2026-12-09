@@ -1,0 +1,12 @@
+node_modules/
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+.env.*
+auth.json
+logins.json
+plugin-auth.json
+codex-aeon-state.json

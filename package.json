@@ -1,0 +1,44 @@
+{
+  "name": "opencode-codex-aeon-auth",
+  "version": "0.1.0",
+  "description": "OpenCode and Magpie provider plugin for Codex Aeon — bridges OpenAI Responses, Chat Completions, and Anthropic Messages to Codex Cloud aeon_child threads.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "lib"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node --test test/codex-aeon.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "codex",
+    "codex-aeon",
+    "aeon_child"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hacksynth/opencode-codex-aeon-auth.git"
+  },
+  "homepage": "https://github.com/hacksynth/opencode-codex-aeon-auth#readme",
+  "bugs": {
+    "url": "https://github.com/hacksynth/opencode-codex-aeon-auth/issues"
+  }
+}
