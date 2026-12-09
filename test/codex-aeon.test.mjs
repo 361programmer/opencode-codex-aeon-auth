@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import os from "node:os"
 import path from "node:path"
 import fs from "node:fs"
-import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS, resolveUpstreamModel, VIRTUAL_IMAGE_MODELS } from "../lib/constants.mjs"
+import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS, resolveUpstreamModel, VIRTUAL_IMAGE_MODELS, NPM_CHAT, NPM_RESPONSES } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readMagpieCodexAuth, refreshOAuthToken, resolveUpstreamCredential } from "../lib/auth.mjs"
 import { AeonChildSessionManager, iterNdjsonEnvelopes, normalizeToolOutputItems, truncateTextHeadTail } from "../lib/aeon-client.mjs"
 import {
@@ -383,9 +383,13 @@ test("virtual gpt-image-2 model is advertised and aliased to gpt-6.2-astra upstr
 
   // Provider hook keeps the virtual model even when no account is signed in.
   const hooks = await CodexAeonPlugin({ magpie: { option: () => true } })
-  const models = await hooks.provider.models({ models: {} }, {})
+  const models = await hooks.provider.models({ models: [{ id: "gpt-6.2-astra", name: "Codex Aeon · GPT-6.2-Astra" }] }, {})
   assert.equal(models["gpt-image-2"].id, "gpt-image-2")
   assert.equal(models["gpt-image-2"].capabilities.output.image, true)
+  // Magpie only lists a plugin's image models in Settings → Models → Images
+  // when the model itself speaks an OpenAI-compatible SDK.
+  assert.equal(models["gpt-image-2"].api.npm, NPM_CHAT)
+  assert.equal(models["gpt-6.2-astra"].api.npm, NPM_RESPONSES)
 })
 
 test("Chat request with image modalities tells upstream to draw and keeps the prompt", () => {
@@ -872,6 +876,8 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "Codex Aeon · GPT-6.2-Astra")
   assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["image"])
+  assert.equal(cfg.provider["codex-aeon"].models["gpt-image-2"].provider.npm, NPM_CHAT)
+  assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].provider.npm, NPM_RESPONSES)
 })
 
 test("readMagpieCodexAuth reads codex entry from Magpie logins.json", () => {

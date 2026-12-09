@@ -55,6 +55,18 @@ function readHeaderValue(init, input, name) {
   return undefined
 }
 
+// Magpie's drawer matching only sends a plugin model to the Images API when
+// the model itself speaks an OpenAI-compatible SDK (@ai-sdk/openai-compatible).
+// A virtual image model that declares @ai-sdk/openai is hidden from
+// Settings → Models → Images → Image generation even though its capabilities
+// say it outputs images only. The plugin answers /images/generations itself
+// for these models, so declaring chat-completions compatibility changes
+// nothing about how the request is served — it only makes the model eligible
+// for Magpie's image-model picker.
+function modelNpm(m) {
+  return m.imageOutput ? NPM_CHAT : NPM_RESPONSES
+}
+
 function toConfigModel(m) {
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
   return {
@@ -77,7 +89,7 @@ function toConfigModel(m) {
     },
     variants,
     provider: {
-      npm: NPM_RESPONSES,
+      npm: modelNpm(m),
       api: VIRTUAL_BASE_URL,
     },
     also: [NPM_CHAT, NPM_ANTHROPIC],
@@ -93,7 +105,7 @@ function toRuntimeModel(m) {
     api: {
       id: m.id,
       url: VIRTUAL_BASE_URL,
-      npm: NPM_RESPONSES,
+      npm: modelNpm(m),
     },
     status: "active",
     headers: {},
